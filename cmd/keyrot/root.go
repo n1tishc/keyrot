@@ -34,21 +34,12 @@ Host keys are always verified against known_hosts; keyrot fails closed on any mi
 	root.PersistentFlags().BoolVar(&g.insecureLab, "insecure-lab", false,
 		"DANGEROUS: skip server host key verification (lab debugging only)")
 
-	root.AddCommand(newScanCmd(g))
+	root.AddCommand(newScanCmd(g), newAuditCmd(g))
 	return root
 }
 
 func (g *globalOpts) loadInventory() (*inventory.Inventory, error) {
 	return inventory.Load(g.inventoryPath)
-}
-
-// dialEndpoint connects to e using the client key currently referenced by <keys_dir>/<name>.current.
-func (g *globalOpts) dialEndpoint(ctx context.Context, inv *inventory.Inventory, e inventory.Endpoint) (*sshx.Client, error) {
-	signer, _, err := sshx.LoadSigner(inv.CurrentKeyPath(e))
-	if err != nil {
-		return nil, err
-	}
-	return g.dialWith(ctx, inv, e, signer)
 }
 
 func (g *globalOpts) dialWith(ctx context.Context, inv *inventory.Inventory, e inventory.Endpoint, signer ssh.Signer) (*sshx.Client, error) {

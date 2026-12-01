@@ -7,6 +7,19 @@ settings:
   known_hosts: lab/.keys/known_hosts  # pinned vendor host keys (strict checking, always)
   state_dir: .keyrot                  # SQLite inventory, JSONL audit log, backups (gitignored)
 
+# Key policy - `keyrot audit` exits 2 on any error-severity violation (use it as a CI/cron gate).
+policy:
+  allowed_key_types: [ssh-ed25519, ecdsa-sha2-nistp256, ecdsa-sha2-nistp384, ssh-rsa]
+  min_rsa_bits: 3072            # NIST SP 800-57: RSA-2048 is only ~112-bit security
+  max_key_age_days: 90          # rotate client keys at least quarterly
+  rotation_due_warning_days: 14 # ROTATION_DUE warning horizon
+
+# Endpoints. A key on an endpoint that is neither keyrot's current key for it nor listed under
+# extra_authorized_keys is reported as UNKNOWN_KEY, e.g.:
+#   extra_authorized_keys:
+#     - fingerprint: SHA256:...
+#       owner: Vendor NOC
+#       reason: vendor-side health check
 endpoints:
   - name: vendor-a
     host: localhost

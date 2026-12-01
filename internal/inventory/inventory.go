@@ -17,6 +17,7 @@ import (
 // Inventory is the parsed inventory.yaml.
 type Inventory struct {
 	Settings  Settings   `yaml:"settings"`
+	Policy    Policy     `yaml:"policy"`
 	Endpoints []Endpoint `yaml:"endpoints"`
 
 	// baseDir is the directory containing the inventory file; relative paths resolve against it.
@@ -38,6 +39,34 @@ type Endpoint struct {
 	Account string `yaml:"account"`
 	Vendor  string `yaml:"vendor"`
 	Contact string `yaml:"contact"`
+
+	// ExtraAuthorizedKeys are keys that are legitimately present on the endpoint but not managed
+	// by keyrot (e.g. the vendor's own monitoring key). Anything else that is not keyrot's current
+	// key for this endpoint is reported as UNKNOWN_KEY.
+	ExtraAuthorizedKeys []ExtraKey `yaml:"extra_authorized_keys"`
+}
+
+// ExtraKey documents an approved, non-managed key on an endpoint.
+type ExtraKey struct {
+	Fingerprint string `yaml:"fingerprint"` // SHA256:...
+	Owner       string `yaml:"owner"`
+	Reason      string `yaml:"reason"`
+}
+
+// Policy is the key policy every endpoint is audited against.
+type Policy struct {
+	AllowedKeyTypes        []string `yaml:"allowed_key_types"`         // ssh wire types
+	MinRSABits             int      `yaml:"min_rsa_bits"`              // e.g. 3072
+	MaxKeyAgeDays          int      `yaml:"max_key_age_days"`          // rotate at least this often
+	RotationDueWarningDays int      `yaml:"rotation_due_warning_days"` // "due soon" horizon
+}
+
+// DefaultPolicy is applied for any policy field the inventory leaves empty.
+var DefaultPolicy = Policy{
+	AllowedKeyTypes:        []string{"ssh-ed25519", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521", "ssh-rsa"},
+	MinRSABits:             3072,
+	MaxKeyAgeDays:          90,
+	RotationDueWarningDays: 14,
 }
 
 // Addr returns host:port suitable for net.Dial and known_hosts lookups.
@@ -87,6 +116,18 @@ func (inv *Inventory) applyDefaults() {
 	}
 	if inv.Settings.StateDir == "" {
 		inv.Settings.StateDir = ".keyrot"
+	}
+	if len(inv.Policy.AllowedKeyTypes) == 0 {
+		inv.Policy.AllowedKeyTypes = DefaultPolicy.AllowedKeyTypes
+	}
+	if inv.Policy.MinRSABits == 0 {
+		inv.Policy.MinRSABits = DefaultPolicy.MinRSABits
+	}
+	if inv.Policy.MaxKeyAgeDays == 0 {
+		inv.Policy.MaxKeyAgeDays = DefaultPolicy.MaxKeyAgeDays
+	}
+	if inv.Policy.RotationDueWarningDays == 0 {
+		inv.Policy.RotationDueWarningDays = DefaultPolicy.RotationDueWarningDays
 	}
 	for i := range inv.Endpoints {
 		if inv.Endpoints[i].Port == 0 {

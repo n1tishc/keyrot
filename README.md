@@ -31,6 +31,37 @@ vendor-a  svc_edt@localhost:2221
   *  1     ssh-rsa  2048  SHA256:JMqUMdQpzTR1b6SM1FWxhtUpGFsu06G86extV8rHMa0  svc_edt@edt-platform created=2023-06-01 host=vendor-a
 ```
 
+## Audit
+
+```bash
+./bin/keyrot scan --all          # live scan of every endpoint -> .keyrot/keyrot.db (first_seen/last_seen)
+./bin/keyrot audit               # scan + policy check; exit 2 on violations (CI/cron gate)
+./bin/keyrot audit --json | jq .summary
+```
+
+```
+ENDPOINT  SEVERITY  CODE           FINGERPRINT           DETAIL
+vendor-a  error     WEAK_KEY_SIZE  SHA256:JMqUMdQpzTR1…  RSA-2048 "svc_edt@edt-platform created=2023-06-01 host=vendor-a" is below the policy minimum of RSA-3072
+vendor-a  error     KEY_TOO_OLD    SHA256:JMqUMdQpzTR1…  RSA-2048 "…" is 1279 days old (created 2023-06-01, from comment); max is 90
+vendor-b  error     UNKNOWN_KEY    SHA256:QxJRrOg9oeWk…  RSA-2048 "jdoe@contractor-laptop" is authorized but is not keyrot's key for this endpoint …
+vendor-b  error     DUPLICATE_KEY  SHA256:QxJRrOg9oeWk…  RSA-2048 "jdoe@contractor-laptop" is also authorized on vendor-c; …
+vendor-b  warning   ROTATION_DUE   SHA256:beKiGGq743En…  RSA-4096 "…" is 80 days old; reaches max age (90) in 10 day(s)
+…
+Summary: 8 violation(s), 1 warning(s)
+```
+
+| Code | Meaning |
+|------|---------|
+| `WEAK_ALGORITHM` / `WEAK_KEY_SIZE` | key type not allowed, or RSA below `min_rsa_bits` |
+| `KEY_TOO_OLD` / `ROTATION_DUE` | age from the key's `created=` comment tag, else the first time keyrot saw it |
+| `UNKNOWN_KEY` | authorized on the server, but not keyrot's key and not in `extra_authorized_keys` |
+| `DUPLICATE_KEY` | the same key trusted by more than one vendor (blast radius) |
+| `INSECURE_PERMISSIONS` | `~/.ssh` or `authorized_keys` group/world-writable |
+| `SCAN_FAILED` | unreachable, auth failure, or host key mismatch: the endpoint could not be audited |
+
+Policy lives in [`inventory.yaml`](inventory.yaml). The engine (`internal/audit`) is a pure function
+of policy + clock + observations, and is unit tested table-style.
+
 ## The lab
 
 | Endpoint | Address          | Seeded client key | Deliberate problem                            |
@@ -69,7 +100,7 @@ vendor-a  svc_edt@localhost:2221
 ## Roadmap
 
 - [x] Slice 0 – walking skeleton: lab + `keyrot scan --host`
-- [ ] Slice 1 – inventory + policy audit
+- [x] Slice 1 – inventory + policy audit
 - [ ] Slice 2 – zero-downtime rotation with rollback
 - [ ] Slice 3 – batch rotation, Ansible, failure handling + RCA
 - [ ] Slice 4 – host key change detection

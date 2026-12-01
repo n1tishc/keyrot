@@ -1,10 +1,14 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"path/filepath"
+	"sync"
 	"text/tabwriter"
+	"time"
 
 	"github.com/spf13/cobra"
 	"golang.org/x/crypto/ssh"
@@ -15,13 +19,17 @@ import (
 
 // scanResult is what scan learned about one endpoint.
 type scanResult struct {
-	Endpoint    string       `json:"endpoint"`
-	Addr        string       `json:"addr"`
-	Account     string       `json:"account"`
-	HostKey     string       `json:"host_key_fingerprint,omitempty"`
-	ClientKeyFP string       `json:"client_key_fingerprint,omitempty"`
-	Keys        []scannedKey `json:"keys"`
-	Error       string       `json:"error,omitempty"`
+	Endpoint    string        `json:"endpoint"`
+	Addr        string        `json:"addr"`
+	Account     string        `json:"account"`
+	Vendor      string        `json:"vendor,omitempty"`
+	ScannedAt   time.Time     `json:"scanned_at"`
+	HostKey     string        `json:"host_key_fingerprint,omitempty"`
+	ClientKeyFP string        `json:"client_key_fingerprint,omitempty"`
+	Keys        []scannedKey  `json:"keys"`
+	Modes       []scannedMode `json:"modes,omitempty"`
+	Error       string        `json:"error,omitempty"`
+	ErrorKind   string        `json:"error_kind,omitempty"`
 }
 
 type scannedKey struct {
@@ -34,66 +42,132 @@ type scannedKey struct {
 	ParseError  string `json:"parse_error,omitempty"`
 }
 
+type scannedMode struct {
+	Path string `json:"path"`
+	Mode uint32 `json:"mode"`
+}
+
 func newScanCmd(g *globalOpts) *cobra.Command {
 	var host string
-	var asJSON bool
+	var all, asJSON bool
 	cmd := &cobra.Command{
-		Use:   "scan --host <endpoint>",
-		Short: "List the authorized keys on an endpoint (fingerprint, type, bits, comment)",
+		Use:   "scan (--host <endpoint> | --all)",
+		Short: "List the authorized keys on endpoints and record them in the inventory DB",
+		Example: `  keyrot scan --host vendor-a
+  keyrot scan --all --json`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if host == "" {
-				return fmt.Errorf("--host is required")
+			if (host == "") == !all {
+				return fmt.Errorf("specify exactly one of --host or --all")
 			}
 			inv, err := g.loadInventory()
 			if err != nil {
 				return err
 			}
-			e, err := inv.Endpoint(host)
+			endpoints, err := selectEndpoints(inv, host, all)
 			if err != nil {
 				return err
 			}
-			res := scanEndpoint(cmd, g, inv, e)
+			store, err := openStore(inv)
+			if err != nil {
+				return err
+			}
+			defer store.Close()
+
+			results := collect(cmd.Context(), g, inv, endpoints)
+			if err := recordScans(cmd.Context(), store, results); err != nil {
+				return err
+			}
+
+			w := cmd.OutOrStdout()
 			if asJSON {
-				enc := json.NewEncoder(cmd.OutOrStdout())
+				enc := json.NewEncoder(w)
 				enc.SetIndent("", "  ")
-				if err := enc.Encode(res); err != nil {
+				if err := enc.Encode(results); err != nil {
 					return err
 				}
 			} else {
-				printScan(cmd.OutOrStdout(), res)
+				for i, r := range results {
+					if i > 0 {
+						fmt.Fprintln(w)
+					}
+					printScan(w, r)
+				}
 			}
-			if res.Error != "" {
-				return &exitError{code: 1, err: fmt.Errorf("%s: %s", res.Endpoint, res.Error)}
+			failed := 0
+			for _, r := range results {
+				if r.Error != "" {
+					failed++
+				}
+			}
+			if failed > 0 {
+				return &exitError{code: 1, err: fmt.Errorf("%d of %d endpoint(s) could not be scanned", failed, len(results))}
 			}
 			return nil
 		},
 	}
 	cmd.Flags().StringVar(&host, "host", "", "endpoint name from the inventory (e.g. vendor-a)")
+	cmd.Flags().BoolVar(&all, "all", false, "scan every endpoint in the inventory")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "output JSON")
 	return cmd
 }
 
-func scanEndpoint(cmd *cobra.Command, g *globalOpts, inv *inventory.Inventory, e inventory.Endpoint) scanResult {
-	res := scanResult{Endpoint: e.Name, Addr: e.Addr(), Account: e.Account, Keys: []scannedKey{}}
+func selectEndpoints(inv *inventory.Inventory, host string, all bool) ([]inventory.Endpoint, error) {
+	if all {
+		return inv.Endpoints, nil
+	}
+	e, err := inv.Endpoint(host)
+	if err != nil {
+		return nil, err
+	}
+	return []inventory.Endpoint{e}, nil
+}
+
+func openStore(inv *inventory.Inventory) (*inventory.Store, error) {
+	return inventory.OpenStore(filepath.Join(inv.StateDir(), "keyrot.db"))
+}
+
+// collect scans endpoints concurrently (bounded) and returns results in inventory order.
+func collect(ctx context.Context, g *globalOpts, inv *inventory.Inventory, endpoints []inventory.Endpoint) []scanResult {
+	results := make([]scanResult, len(endpoints))
+	sem := make(chan struct{}, 4)
+	var wg sync.WaitGroup
+	for i, e := range endpoints {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			results[i] = scanEndpoint(ctx, g, inv, e)
+		}()
+	}
+	wg.Wait()
+	return results
+}
+
+func scanEndpoint(ctx context.Context, g *globalOpts, inv *inventory.Inventory, e inventory.Endpoint) scanResult {
+	res := scanResult{Endpoint: e.Name, Addr: e.Addr(), Account: e.Account, Vendor: e.Vendor,
+		ScannedAt: time.Now().UTC(), Keys: []scannedKey{}}
+	fail := func(err error) scanResult {
+		res.Error = err.Error()
+		res.ErrorKind = sshx.ErrorKind(err)
+		return res
+	}
 	signer, _, err := sshx.LoadSigner(inv.CurrentKeyPath(e))
 	if err != nil {
-		res.Error = err.Error()
-		return res
+		return fail(err)
 	}
 	res.ClientKeyFP = ssh.FingerprintSHA256(signer.PublicKey())
 
-	client, err := g.dialWith(cmd.Context(), inv, e, signer)
+	client, err := g.dialWith(ctx, inv, e, signer)
 	if err != nil {
-		res.Error = err.Error()
-		return res
+		return fail(err)
 	}
 	defer client.Close()
 	res.HostKey = ssh.FingerprintSHA256(client.HostKey)
 
 	keys, _, err := client.ReadAuthorizedKeys()
 	if err != nil {
-		res.Error = err.Error()
-		return res
+		return fail(err)
 	}
 	for _, k := range keys {
 		sk := scannedKey{Line: k.Line, Fingerprint: k.Fingerprint, Type: k.Type, Bits: k.Bits, Comment: k.Comment}
@@ -103,11 +177,45 @@ func scanEndpoint(cmd *cobra.Command, g *globalOpts, inv *inventory.Inventory, e
 		sk.InUse = k.Valid() && k.Fingerprint == res.ClientKeyFP
 		res.Keys = append(res.Keys, sk)
 	}
+
+	// Modes of the paths sshd StrictModes checks (informational; failures here are non-fatal).
+	if _, paths, err := client.StrictModesPaths(); err == nil {
+		s, _ := client.SFTP()
+		for _, p := range paths {
+			if st, err := s.Lstat(p); err == nil {
+				res.Modes = append(res.Modes, scannedMode{Path: p, Mode: uint32(st.Mode().Perm())})
+			}
+		}
+	}
 	return res
 }
 
+func recordScans(ctx context.Context, store *inventory.Store, results []scanResult) error {
+	for _, r := range results {
+		var obs []inventory.ObservedKey
+		for _, k := range r.Keys {
+			if k.ParseError != "" {
+				continue
+			}
+			obs = append(obs, inventory.ObservedKey{Fingerprint: k.Fingerprint, Type: k.Type, Bits: k.Bits, Comment: k.Comment})
+		}
+		var scanErr error
+		if r.Error != "" {
+			scanErr = fmt.Errorf("%s", r.Error)
+		}
+		if err := store.RecordScan(ctx, r.Endpoint, r.Account, r.ScannedAt, obs, scanErr); err != nil {
+			return fmt.Errorf("record scan for %s: %w", r.Endpoint, err)
+		}
+	}
+	return nil
+}
+
 func printScan(w io.Writer, r scanResult) {
-	fmt.Fprintf(w, "%s  %s@%s\n", r.Endpoint, r.Account, r.Addr)
+	fmt.Fprintf(w, "%s  %s@%s", r.Endpoint, r.Account, r.Addr)
+	if r.Vendor != "" {
+		fmt.Fprintf(w, "  (%s)", r.Vendor)
+	}
+	fmt.Fprintln(w)
 	if r.HostKey != "" {
 		fmt.Fprintf(w, "  host key (verified): %s\n", r.HostKey)
 	}
