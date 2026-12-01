@@ -1,0 +1,59 @@
+# keyrot lab: three external "vendor" SFTP endpoints.
+#
+#   vendor-a  -> localhost:2221
+#   vendor-b  -> localhost:2222
+#   vendor-c  -> localhost:2223
+#
+# Each runs sshd as the service account `svc_edt` (home: /config). /config lives in a *named
+# volume* (not a bind mount) so Linux ownership/mode semantics - which sshd's StrictModes depends
+# on - behave the same on macOS Docker Desktop and on Linux CI runners.
+#
+# Keys are NOT seeded through the image's PUBLIC_KEY* env vars: the image re-appends those on
+# every container start, which would silently resurrect a revoked key. lab/bootstrap.sh seeds
+# authorized_keys with `docker exec` instead.
+
+x-vendor: &vendor
+  build: .
+  image: keyrot-lab-vendor:local
+  environment:
+    USER_NAME: svc_edt
+    PUID: "1000"
+    PGID: "1000"
+    TZ: Etc/UTC
+    PASSWORD_ACCESS: "false"
+    SUDO_ACCESS: "false"
+    LOG_STDOUT: "true"
+  healthcheck:
+    test: ["CMD-SHELL", "nc -z localhost 2222"]
+    interval: 2s
+    timeout: 2s
+    retries: 30
+    start_period: 5s
+  restart: unless-stopped
+
+services:
+  vendor-a:
+    <<: *vendor
+    container_name: keyrot-vendor-a
+    hostname: vendor-a
+    ports: ["2221:2222"]
+    volumes: ["vendor-a-config:/config"]
+
+  vendor-b:
+    <<: *vendor
+    container_name: keyrot-vendor-b
+    hostname: vendor-b
+    ports: ["2222:2222"]
+    volumes: ["vendor-b-config:/config"]
+
+  vendor-c:
+    <<: *vendor
+    container_name: keyrot-vendor-c
+    hostname: vendor-c
+    ports: ["2223:2222"]
+    volumes: ["vendor-c-config:/config"]
+
+volumes:
+  vendor-a-config:
+  vendor-b-config:
+  vendor-c-config:

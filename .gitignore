@@ -1,0 +1,26 @@
+# --- Secrets: never commit key material -------------------------------------
+lab/.keys/
+*.pem
+id_rsa*
+id_ed25519*
+id_ecdsa*
+
+# --- keyrot runtime state ---------------------------------------------------
+.keyrot/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+audit.log.jsonl
+report.html
+
+# --- Build output -----------------------------------------------------------
+/bin/
+/dist/
+*.test
+coverage.out
+
+# --- Editors / OS -----------------------------------------------------------
+.DS_Store
+.idea/
+.vscode/

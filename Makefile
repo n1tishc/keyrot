@@ -1,0 +1,58 @@
+SHELL   := /bin/bash
+BIN     := bin/keyrot
+COMPOSE := docker compose -f lab/docker-compose.yml
+GO_SRC  := $(shell find cmd internal -name '*.go' 2>/dev/null) go.mod go.sum
+
+.DEFAULT_GOAL := help
+
+.PHONY: help
+help: ## Show this help
+	@grep -hE '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN{FS=":.*?## "}{printf "  \033[36m%-24s\033[0m %s\n",$$1,$$2}'
+
+# ---------------------------------------------------------------- build / test
+$(BIN): $(GO_SRC)
+	go build -o $(BIN) ./cmd/keyrot
+
+.PHONY: build
+build: $(BIN) ## Build the keyrot CLI into bin/
+
+.PHONY: test
+test: ## Run unit tests
+	go test ./...
+
+.PHONY: test-integration
+test-integration: build ## Run integration tests against the running lab (make lab-up first)
+	go test -tags integration -count=1 -v ./test/...
+
+.PHONY: lint
+lint: ## go vet + gofmt check
+	go vet ./...
+	@test -z "$$(gofmt -l cmd internal)" || (gofmt -l cmd internal; echo "gofmt needed"; exit 1)
+
+# ---------------------------------------------------------------- lab
+.PHONY: lab-up
+lab-up: ## Start the 3 vendor SFTP containers and seed keys/known_hosts
+	$(COMPOSE) up -d --build --wait
+	./lab/bootstrap.sh
+
+.PHONY: lab-bootstrap
+lab-bootstrap: ## Re-seed the running lab to its initial state (keeps client key files)
+	./lab/bootstrap.sh
+
+.PHONY: lab-down
+lab-down: ## Stop the lab (keeps volumes)
+	$(COMPOSE) down
+
+.PHONY: lab-reset
+lab-reset: ## Destroy lab volumes, client keys and keyrot state, then start fresh
+	$(COMPOSE) down -v
+	rm -rf lab/.keys .keyrot
+	$(MAKE) lab-up
+
+.PHONY: lab-logs
+lab-logs: ## Tail sshd logs from all vendors
+	$(COMPOSE) logs -f --tail=50
+
+.PHONY: clean
+clean: ## Remove build output
+	rm -rf bin

@@ -1,0 +1,30 @@
+# keyrot inventory: every SFTP endpoint whose client key keyrot manages.
+#
+# The "vendors" are the three containers in lab/docker-compose.yml.
+
+settings:
+  keys_dir: lab/.keys                 # client private keys + <endpoint>.current pointers (gitignored)
+  known_hosts: lab/.keys/known_hosts  # pinned vendor host keys (strict checking, always)
+  state_dir: .keyrot                  # SQLite inventory, JSONL audit log, backups (gitignored)
+
+endpoints:
+  - name: vendor-a
+    host: localhost
+    port: 2221
+    account: svc_edt
+    vendor: Acme Freight
+    contact: edi-ops@acme-freight.example
+
+  - name: vendor-b
+    host: localhost
+    port: 2222
+    account: svc_edt
+    vendor: Borealis Bank
+    contact: sftp-support@borealis-bank.example
+
+  - name: vendor-c
+    host: localhost
+    port: 2223
+    account: svc_edt
+    vendor: Cobalt Health
+    contact: integrations@cobalt-health.example
