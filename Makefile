@@ -53,6 +53,15 @@ lab-reset: ## Destroy lab volumes, client keys and keyrot state, then start fres
 lab-logs: ## Tail sshd logs from all vendors
 	$(COMPOSE) logs -f --tail=50
 
+# ---------------------------------------------------------------- demo
+.PHONY: demo
+demo: build ## End-to-end demo: reset -> scan -> audit -> rotate-all (+ live transfers) -> report
+	./scripts/demo.sh
+
+.PHONY: demo-gif
+demo-gif: build ## Re-record docs/demo.gif with vhs (lab must be up)
+	vhs docs/demo.tape
+
 # ---------------------------------------------------------------- scenarios
 .PHONY: rotate-all
 rotate-all: build ## Rotate every endpoint (concurrency 2, respects rotation windows)

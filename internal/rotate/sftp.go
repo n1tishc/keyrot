@@ -88,7 +88,7 @@ func (s *AuthorizedKeysServer) Backup(_ context.Context, snap Snapshot) (string,
 	if err := os.WriteFile(local, snap.Content, 0o600); err != nil {
 		return "", fmt.Errorf("local backup: %w", err)
 	}
-	return fmt.Sprintf("~/%s (remote), %s (local)", remote, local), nil
+	return fmt.Sprintf("~/%s (remote), %s (local)", remote, sshx.DisplayPath(local)), nil
 }
 
 // Add appends pub (idempotent) and verifies it landed.

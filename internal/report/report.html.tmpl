@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>keyrot key report</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #ffffff; --ink: #14171c; --muted: #5d6673; --line: #e2e5ea;
+    --accent: #2f5bd3; --ok: #1d7f4e; --warn: #a86400; --bad: #b42318;
+    --ok-bg: #e5f4ec; --warn-bg: #fdf1dc; --bad-bg: #fde8e6;
+    --c1: #2f5bd3; --c2: #6c8ef0; --c3: #b42318; --c4: #a86400;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f1216; --panel: #171b21; --ink: #e8ebf0; --muted: #98a1ae; --line: #2a3039;
+      --accent: #7c9cff; --ok: #5cc98d; --warn: #f0b14a; --bad: #ff7a6b;
+      --ok-bg: #16301f; --warn-bg: #33270f; --bad-bg: #3a1714;
+      --c1: #7c9cff; --c2: #a9bcff; --c3: #ff7a6b; --c4: #f0b14a;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 14px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 1180px; margin: 0 auto; padding: 32px 16px 64px; }
+  header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 8px 24px;
+           border-bottom: 1px solid var(--line); padding-bottom: 16px; margin-bottom: 24px; }
+  h1 { font-size: 22px; margin: 0; letter-spacing: -0.01em; }
+  h1 span { color: var(--muted); font-weight: 400; }
+  h2 { font-size: 15px; margin: 32px 0 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+  .meta { color: var(--muted); font-size: 13px; }
+  code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; }
+  .tile { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
+  .tile .v { font-size: 28px; font-weight: 650; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
+  .tile .l { color: var(--muted); font-size: 12.5px; }
+  .tile.bad .v { color: var(--bad); } .tile.warn .v { color: var(--warn); } .tile.ok .v { color: var(--ok); }
+  .charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 12px; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px; }
+  .panel h3 { margin: 0 0 8px; font-size: 13.5px; }
+  .panel canvas { width: 100% !important; height: 220px !important; }
+  .scroll { overflow-x: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; }
+  table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+  th, td { text-align: left; padding: 8px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { font-size: 12px; color: var(--muted); font-weight: 600; white-space: nowrap; }
+  tr:last-child td { border-bottom: 0; }
+  td.num { text-align: right; }
+  td.nowrap, th { white-space: nowrap; }
+  .clamp { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; max-width: 460px; }
+  .pill { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 650; letter-spacing: .02em; }
+  .pill.ok { color: var(--ok); background: var(--ok-bg); }
+  .pill.warn { color: var(--warn); background: var(--warn-bg); }
+  .pill.bad { color: var(--bad); background: var(--bad-bg); }
+  .pill.drill { color: var(--muted); background: var(--line); }
+  .sub { color: var(--muted); font-size: 12px; }
+  .empty { padding: 16px; color: var(--muted); }
+  footer { margin-top: 40px; color: var(--muted); font-size: 12px; }
+</style>
+</head>
+<body>
+<main>
+<header>
+  <h1>keyrot <span>SSH key lifecycle report</span></h1>
+  <div class="meta">Generated {{ts .GeneratedAt}} · policy: max age {{.Policy.MaxKeyAgeDays}}d, RSA ≥ {{.Policy.MinRSABits}}, due-soon horizon {{.Policy.RotationDueWarningDays}}d</div>
+</header>
+
+<section class="tiles" aria-label="Key performance indicators">
+  <div class="tile"><div class="v">{{.ManagedKeys}}</div><div class="l">keys under management<br><span class="sub">{{.AuthorizedKeys}} authorized in total</span></div></div>
+  <div class="tile {{if eq .EndpointsHealthy .EndpointsTotal}}ok{{else}}bad{{end}}"><div class="v">{{.EndpointsHealthy}}/{{.EndpointsTotal}}</div><div class="l">endpoints compliant</div></div>
+  <div class="tile {{if gt .ViolationsTotal 0}}bad{{else}}ok{{end}}"><div class="v">{{.ViolationsTotal}}</div><div class="l">policy violations</div></div>
+  <div class="tile {{if gt .Overdue 0}}bad{{else}}ok{{end}}"><div class="v">{{.Overdue}}</div><div class="l">managed keys overdue</div></div>
+  <div class="tile {{if gt .DueSoon 0}}warn{{else}}ok{{end}}"><div class="v">{{.DueSoon}}</div><div class="l">due in next {{.Policy.RotationDueWarningDays}} days</div></div>
+  <div class="tile"><div class="v">{{pct .RotationSuccess}}</div><div class="l">rotation success rate<br><span class="sub">rotations: {{.RotationsAttempts}} · drills excluded: {{.Drills}}</span></div></div>
+  <div class="tile"><div class="v">{{if .MeanRotationText}}{{.MeanRotationText}}{{else}}–{{end}}</div><div class="l">mean rotation time<br><span class="sub">successful rollbacks: {{.Rollbacks}}</span></div></div>
+  <div class="tile {{if gt .HostKeyIncidents 0}}warn{{end}}"><div class="v">{{.HostKeyIncidents}}</div><div class="l">host key mismatch events</div></div>
+</section>
+
+<h2>Charts</h2>
+<section class="charts">
+  <div class="panel"><h3>Authorized keys by age</h3><canvas id="ageChart" role="img" aria-label="Keys by age bucket"></canvas></div>
+  <div class="panel"><h3>Policy violations by type</h3><canvas id="codeChart" role="img" aria-label="Violations by type"></canvas></div>
+  <div class="panel"><h3>Managed key age vs. max age ({{.Policy.MaxKeyAgeDays}}d)</h3><div class="sub">bars capped at 2× max age; hover for the real value</div><canvas id="epChart" role="img" aria-label="Key age per endpoint"></canvas></div>
+</section>
+
+<h2>Endpoints</h2>
+<div class="scroll"><table>
+  <thead><tr><th>Endpoint</th><th>Status</th><th>Vendor</th><th>Managed key</th><th class="num">Age</th><th class="num">Days left</th><th class="num">Keys</th><th class="num">Findings</th><th>Last rotation</th><th>Window</th></tr></thead>
+  <tbody>
+  {{range .Endpoints}}
+    <tr>
+      <td class="nowrap"><strong>{{.Name}}</strong></td>
+      <td><span class="pill {{.StatusClass}}">{{.Status}}</span>{{if .ScanError}}<div class="sub">{{.ScanError}}</div>{{end}}</td>
+      <td>{{.Vendor}}<div class="sub">{{.Contact}}</div></td>
+      <td>{{if .KeyFingerprint}}{{.KeyType}} {{.KeyBits}}<div class="sub mono">{{short .KeyFingerprint}}</div>{{else}}–{{end}}</td>
+      <td class="num">{{if .KeyFingerprint}}{{.KeyAgeDays}}d<div class="sub">{{.AgeSource}}</div>{{else}}–{{end}}</td>
+      <td class="num">{{if .KeyFingerprint}}{{.DaysUntilDue}}{{else}}–{{end}}</td>
+      <td class="num">{{.AuthorizedKeys}}</td>
+      <td class="num">{{.Errors}} / {{.Warnings}}<div class="sub">err / warn</div></td>
+      <td class="nowrap">{{if .LastRotation}}{{.LastRotation}}{{else}}<span class="sub">never</span>{{end}}</td>
+      <td class="sub">{{.Window}}</td>
+    </tr>
+  {{end}}
+  </tbody>
+</table></div>
+
+<h2>Findings</h2>
+<div class="scroll">
+{{if .Findings}}
+<table>
+  <thead><tr><th>Endpoint</th><th>Severity</th><th>Code</th><th>Detail</th><th>Remediation</th></tr></thead>
+  <tbody>
+  {{range .Findings}}
+    <tr>
+      <td class="nowrap">{{.Endpoint}}</td>
+      <td><span class="pill {{if eq (print .Severity) "error"}}bad{{else}}warn{{end}}">{{.Severity}}</span></td>
+      <td class="mono">{{.Code}}</td>
+      <td>{{.Detail}}{{if .Fingerprint}}<div class="sub mono">{{.Fingerprint}}</div>{{end}}</td>
+      <td class="sub">{{.Remediation}}</td>
+    </tr>
+  {{end}}
+  </tbody>
+</table>
+{{else}}<div class="empty">No findings. Every key complies with policy.</div>{{end}}
+</div>
+
+<h2>Rotation history</h2>
+<div class="scroll">
+{{if .RecentRotations}}
+<table>
+  <thead><tr><th>When</th><th>Endpoint</th><th>Result</th><th>Tool</th><th class="num">Duration</th><th>Old → new key</th><th>Detail</th></tr></thead>
+  <tbody>
+  {{range .RecentRotations}}
+    <tr>
+      <td class="sub nowrap">{{ts .When}}</td>
+      <td class="nowrap">{{.Endpoint}}</td>
+      <td><span class="pill {{if eq .Result "success"}}ok{{else if eq .Result "drill"}}drill{{else}}bad{{end}}">{{.Result}}</span></td>
+      <td class="sub">{{.Tool}}</td>
+      <td class="num">{{if .Duration}}{{.Duration}}{{else}}–{{end}}</td>
+      <td class="mono">{{short .OldFP}}{{if .NewFP}} → {{short .NewFP}}{{end}}</td>
+      <td class="sub">{{if .FailedStep}}at {{.FailedStep}}{{if .RolledBack}}, rolled back{{end}}{{end}}{{if .Error}}<div class="clamp" title="{{.Error}}">{{.Error}}</div>{{end}}</td>
+    </tr>
+  {{end}}
+  </tbody>
+</table>
+{{else}}<div class="empty">No rotations recorded yet.</div>{{end}}
+</div>
+
+<footer>Generated by <code>keyrot report</code> from a live scan of every endpoint plus <code>.keyrot/audit.log.jsonl</code>.</footer>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js" integrity="sha384-9nhczxUqK87bcKHh20fSQcTGD4qq5GhayNYSYWqwBkINBhOfQLg/P5HG5lF1urn4" crossorigin="anonymous"></script>
+<script>
+(function () {
+  if (!window.Chart) return; // tables above carry the same numbers
+  var d = {{.ChartJSON}};
+  var css = getComputedStyle(document.documentElement);
+  var v = function (n) { return css.getPropertyValue(n).trim(); };
+  Chart.defaults.color = v('--muted');
+  Chart.defaults.borderColor = v('--line');
+  Chart.defaults.font.family = getComputedStyle(document.body).fontFamily;
+  var common = { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } },
+                 scales: { x: { grid: { display: false } }, y: { beginAtZero: true, ticks: { precision: 0 } } } };
+
+  new Chart(document.getElementById('ageChart'), { type: 'bar', options: common,
+    data: { labels: d.ageLabels, datasets: [{ data: d.ageCounts, borderRadius: 4,
+      backgroundColor: [v('--c1'), v('--c4'), v('--c3')] }] } });
+
+  new Chart(document.getElementById('codeChart'), { type: 'bar',
+    options: Object.assign({}, common, { indexAxis: 'y',
+      scales: { x: { beginAtZero: true, ticks: { precision: 0 } }, y: { grid: { display: false } } } }),
+    data: { labels: d.codeLabels, datasets: [{ data: d.codeCounts, borderRadius: 4, backgroundColor: v('--c3') }] } });
+
+  new Chart(document.getElementById('epChart'), { type: 'bar',
+    options: Object.assign({}, common, { indexAxis: 'y',
+      plugins: { legend: { display: false }, tooltip: { callbacks: {
+        label: function (c) { return d.epAge[c.dataIndex] + ' days old (max ' + d.maxAge + ')'; } } } },
+      scales: { x: { beginAtZero: true, max: d.maxAge * 2 }, y: { grid: { display: false } } } }),
+    data: { labels: d.epLabels, datasets: [{ data: d.epAge.map(function (a) { return Math.min(a, d.maxAge * 2); }), borderRadius: 4,
+      backgroundColor: d.epAge.map(function (a) {
+        return a > d.maxAge ? v('--c3') : (d.maxAge - a <= {{.Policy.RotationDueWarningDays}} ? v('--c4') : v('--c1')); }) }] } });
+})();
+</script>
+</body>
+</html>

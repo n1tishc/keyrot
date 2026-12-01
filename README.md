@@ -1,29 +1,79 @@
 # keyrot
 
+[![ci](https://github.com/n1tishc/keyrot/actions/workflows/ci.yml/badge.svg)](https://github.com/n1tishc/keyrot/actions/workflows/ci.yml)
+
 **SSH key lifecycle automation for enterprise secure file transfer.**
 
 Enterprise file-transfer (EDT) platforms authenticate to dozens of external vendor SFTP endpoints
-with SSH keys. Those keys sprawl: nobody knows which keys are on which vendor, weak RSA-1024/2048
-keys live for years, departed contractors' keys stay authorized, and rotation is avoided because a
-botched swap breaks a nightly payment or claims feed.
+with SSH keys. Those keys sprawl. Nobody knows which keys are on which vendor, weak RSA-2048 keys
+live for years, and departed contractors' keys stay authorized. The same key gets reused across vendors.
+Rotation gets postponed because a botched swap breaks a nightly payment or claims feed.
 
-`keyrot` automates the full lifecycle: **inventory → audit → zero-downtime rotation → verification → reporting**,
-against a local lab of three vendor SFTP servers.
+`keyrot` is a Go CLI that automates the whole lifecycle against a local lab of three vendor SFTP
+servers: **inventory → audit → zero-downtime rotation → verification → reporting**.
 
-> Status: built in vertical slices. See [Roadmap](#roadmap) for what is done.
+![demo](docs/demo.gif)
 
-## Quick start
+## 60-second demo
 
-Requirements: Go 1.27+, Docker (with Compose v2), `ssh-keygen`, `make`; for the Ansible path, `ansible-core` + `ansible-galaxy collection install ansible.posix`.
+Requirements: Go 1.27+, Docker with Compose v2, `ssh-keygen`, `make`. For the Ansible path you also
+need `ansible-core` and `ansible-galaxy collection install ansible.posix`.
 
 ```bash
-make lab-up          # 3 vendor SFTP containers + seeded keys + pinned known_hosts
-make build
+make lab-up    # 3 vendor SFTP containers, deliberately messy key estate, pinned host keys
+make demo      # scan -> audit -> rotate-all (while a transfer job runs) -> audit -> report.html
+```
+
+## Features
+
+* **Inventory**: `scan` reads every vendor's `authorized_keys` over SFTP and records each key
+  (SHA256 fingerprint, type, bits, comment, first/last seen) in SQLite.
+* **Policy audit**: weak algorithms and sizes, stale keys, keys due soon, unknown keys, keys reused
+  across vendors, unsafe `~/.ssh` permissions, unreachable endpoints. Exits 2 on violations, so it
+  works as a CI/cron gate.
+* **Zero-downtime rotation**: stage (overlap) → verify by real SFTP round trip → atomic cutover →
+  grace → revoke → prove the old key is *rejected*. Automatic, verified rollback on any failure, and
+  `--drill-fail-at` rehearses rollback against a live server.
+* **Fleet rotation**: `--all --concurrency N`, per-vendor rotation windows, per-endpoint failure
+  isolation, summary table. Includes an **Ansible** playbook doing the same with `--check` support.
+* **Host key change detection**: fails closed on `HOST_KEY_MISMATCH`. Explicit, audited
+  `hostkey accept` only after out-of-band confirmation.
+* **Audit trail**: every state-changing step is appended to a JSONL log (fsync per event).
+* **KPI report**: one static HTML page with key age buckets, keys due, violations by type, rotation
+  success rate, mean rotation time and last rotation per vendor.
+* **Docs**: [ARCHITECTURE](docs/ARCHITECTURE.md) (state machine, overlap, rollback, threat model) and
+  [RUNBOOK](docs/RUNBOOK.md) (procedure, vendor checklist, troubleshooting, a real RCA).
+
+## Architecture
+
+```mermaid
+flowchart LR
+  subgraph platform["EDT platform"]
+    K["keyrot CLI"] --> DB[("SQLite<br/>key inventory")]
+    K --> L["audit.log.jsonl"]
+    K --> R["report.html"]
+    K -- "atomic symlink swap" --> P["&lt;vendor&gt;.current<br/>client keys"]
+    J["transfer jobs"] --> P
+    AN["Ansible<br/>rotate.yml"] --> P
+  end
+  subgraph vendors["Vendor SFTP endpoints"]
+    A["vendor-a"]
+    B["vendor-b"]
+    C["vendor-c"]
+  end
+  K -- "SSH/SFTP, strict known_hosts" --> A & B & C
+  AN -- "authorized_key module" --> A & B & C
+  J -- "SFTP" --> A & B & C
+```
+
+## Quick tour
+
+```bash
 ./bin/keyrot scan --host vendor-a
 ```
 
 ```
-vendor-a  svc_edt@localhost:2221
+vendor-a  svc_edt@localhost:2221  (Acme Freight)
   host key (verified): SHA256:JtsDjiufYKowQuf0zlDQhbw2MoBopiM/7DBNXnz+KY8
   1 authorized key(s)   (* = key keyrot currently authenticates with)
 
@@ -142,6 +192,18 @@ only pins a fingerprint the server is *currently presenting* and that the operat
 out-of-band source. It is audited with operator and ticket. See the
 [runbook](docs/RUNBOOK.md#vendor-announces-host-key-change).
 
+## KPI report
+
+```bash
+./bin/keyrot report -o report.html
+```
+
+![report](docs/report.png)
+
+Key age uses the `created=` tag keyrot stamps into every key comment (authorized_keys has no
+timestamp), falling back to first-seen for legacy keys. Rotation success rate excludes rollback
+drills. Both are computed by a pure, unit-tested `report.Build`.
+
 ## The lab
 
 | Endpoint | Address          | Seeded client key | Deliberate problem                            |
@@ -163,6 +225,8 @@ out-of-band source. It is audited with operator and ticket. See the
 | `make lab-reset`    | destroy volumes, keys and keyrot state; start from scratch           |
 | `make lab-down`     | stop the vendors                                                     |
 | `make lab-logs`     | follow sshd logs                                                     |
+| `make demo`         | end-to-end demo (resets the lab first)                               |
+| `make demo-gif`     | re-record `docs/demo.gif` with vhs                                   |
 | `make test`         | unit tests                                                           |
 | `make test-integration` | integration tests against the running lab (zero-downtime + rollback drill) |
 | `make rotate-all`   | `keyrot rotate --all --concurrency 2`                                |
@@ -184,6 +248,9 @@ out-of-band source. It is audited with operator and ticket. See the
 * **Rotation logic behind interfaces** (`Server`, `Prober`, `ClientKeys`), so every failure/rollback
   path is unit tested with fakes, and the same state machine can drive other backends (e.g. AWS
   Transfer Family's `ImportSshPublicKey` / `DeleteSshPublicKey`).
+* **The tool earns trust from evidence it can show.** Zero downtime is asserted by a transfer loop
+  in CI (0 failures), rollback by a drill against a real server, and the RCA by captured `ssh -vvv`
+  and sshd logs.
 * **Named volumes, not bind mounts** for vendor home directories, so sshd `StrictModes`
   ownership/permission checks behave identically on macOS and Linux CI.
 
@@ -194,5 +261,5 @@ out-of-band source. It is audited with operator and ticket. See the
 - [x] Slice 2 – zero-downtime rotation with rollback
 - [x] Slice 3 – batch rotation, Ansible, failure handling + RCA
 - [x] Slice 4 – host key change detection
-- [ ] Slice 5 – KPI report
+- [x] Slice 5 – KPI report
 - [ ] Slice 6 – AWS Transfer Family (optional)

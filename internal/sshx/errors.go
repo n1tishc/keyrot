@@ -6,6 +6,8 @@ import (
 	"net"
 	"os"
 	"path"
+	"path/filepath"
+	"strings"
 	"syscall"
 )
 
@@ -63,4 +65,17 @@ func (c *Client) StrictModesPaths() (home string, paths []string, err error) {
 		return "", nil, err
 	}
 	return home, []string{path.Join(home, AuthorizedKeysPath), path.Join(home, ".ssh"), home}, nil
+}
+
+// DisplayPath shortens p to be relative to the working directory when it lies beneath it, so
+// operator output and audit details don't carry machine-specific absolute paths.
+func DisplayPath(p string) string {
+	wd, err := os.Getwd()
+	if err != nil {
+		return p
+	}
+	if r, err := filepath.Rel(wd, p); err == nil && !strings.HasPrefix(r, "..") {
+		return r
+	}
+	return p
 }

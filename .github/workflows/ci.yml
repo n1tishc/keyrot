@@ -64,12 +64,17 @@ jobs:
           make ansible-rotate
           ./bin/keyrot scan --all
 
-      - name: Upload audit log
+      - name: End-to-end demo (scan, audit, rotate-all, report)
+        run: DEMO_PAUSE=0 make demo
+
+      - name: Upload report and audit log
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: keyrot-audit-log
-          path: .keyrot/audit.log.jsonl
+          name: keyrot-report
+          path: |
+            report.html
+            .keyrot/audit.log.jsonl
           if-no-files-found: ignore
 
       - name: Lab logs on failure

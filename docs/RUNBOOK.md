@@ -166,7 +166,7 @@ after the new fingerprint is confirmed **out of band**.
    $ keyrot hostkey accept --host vendor-b --fingerprint SHA256:GVw80EFt7xMhhQsN1Gb/L71nFOoqnee4Pz9xLAKsMk8 --ticket CHG-1042
    Pinned ssh-ed25519 SHA256:GVw80EFt… for vendor-b (localhost:2222)
      replaced 3 previous pin(s); backup: lab/.keys/known_hosts.bak-20261201T205410Z
-     audit: HOST_KEY_ACCEPTED by nitishc ticket CHG-1042
+     audit: HOST_KEY_ACCEPTED by ops-oncall ticket CHG-1042
    ```
    `accept` re-fetches the keys and refuses unless the server *currently presents* exactly that
    fingerprint (`HOST_KEY_ACCEPT_REFUSED` is logged otherwise). It pins **only** the confirmed key type.

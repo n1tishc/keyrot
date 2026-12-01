@@ -42,11 +42,11 @@ type HostKeyError struct {
 func (e *HostKeyError) Error() string {
 	if e.Kind == HostKeyUnknown {
 		return fmt.Sprintf("%s: %s presented %s %s, which is not in %s (refusing to connect)",
-			e.Kind, e.Addr, e.PresentedTy, e.Presented, e.KnownHosts)
+			e.Kind, e.Addr, e.PresentedTy, e.Presented, DisplayPath(e.KnownHosts))
 	}
 	return fmt.Sprintf("%s: %s presented %s %s but %s pins %s - possible MITM or an unannounced vendor "+
 		"host key change (refusing to connect)",
-		e.Kind, e.Addr, e.PresentedTy, e.Presented, e.KnownHosts, strings.Join(e.Expected, ", "))
+		e.Kind, e.Addr, e.PresentedTy, e.Presented, DisplayPath(e.KnownHosts), strings.Join(e.Expected, ", "))
 }
 
 // ErrAuthFailed means the server rejected our key (as opposed to a network/host-key failure).

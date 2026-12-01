@@ -201,7 +201,7 @@ func printRotationResult(w io.Writer, r rotate.Result) {
 	case rotate.StatusSuccess:
 		fmt.Fprintf(w, "SUCCESS  %s rotated in %s\n", r.Endpoint, r.Duration.Round(time.Millisecond))
 		fmt.Fprintf(w, "  old key  %s  (revoked, verified rejected)\n", r.OldFingerprint)
-		fmt.Fprintf(w, "  new key  %s  %s\n", r.NewFingerprint, r.NewKeyPath)
+		fmt.Fprintf(w, "  new key  %s  %s\n", r.NewFingerprint, sshx.DisplayPath(r.NewKeyPath))
 	case rotate.StatusPlanned:
 		fmt.Fprintf(w, "PLAN for %s (nothing changed):\n", r.Endpoint)
 		for i, p := range r.Plan {

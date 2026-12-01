@@ -154,7 +154,7 @@ func newHostkeyAcceptCmd(g *globalOpts) *cobra.Command {
 
 			w := cmd.OutOrStdout()
 			fmt.Fprintf(w, "Pinned %s %s for %s (%s)\n", match.Type(), fingerprint, e.Name, e.Addr())
-			fmt.Fprintf(w, "  replaced %d previous pin(s); backup: %s\n", len(removed), backup)
+			fmt.Fprintf(w, "  replaced %d previous pin(s); backup: %s\n", len(removed), sshx.DisplayPath(backup))
 			fmt.Fprintf(w, "  audit: HOST_KEY_ACCEPTED by %s%s\n", operator, map[bool]string{true: " ticket " + ticket}[ticket != ""])
 			return nil
 		},
