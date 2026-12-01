@@ -54,6 +54,9 @@
   .pill.drill { color: var(--muted); background: var(--line); }
   .sub { color: var(--muted); font-size: 12px; }
   .empty { padding: 16px; color: var(--muted); }
+  .note { background: var(--panel); border: 1px solid var(--line); border-left: 3px solid var(--accent);
+          border-radius: 8px; padding: 10px 14px; margin: -8px 0 24px; color: var(--muted); font-size: 13px; }
+  .note a { color: var(--accent); }
   footer { margin-top: 40px; color: var(--muted); font-size: 12px; }
 </style>
 </head>
@@ -63,6 +66,7 @@
   <h1>keyrot <span>SSH key lifecycle report</span></h1>
   <div class="meta">Generated {{ts .GeneratedAt}} · policy: max age {{.Policy.MaxKeyAgeDays}}d, RSA ≥ {{.Policy.MinRSABits}}, due-soon horizon {{.Policy.RotationDueWarningDays}}d</div>
 </header>
+{{if .Note}}<p class="note">{{.Note}} · <a href="https://github.com/n1tishc/keyrot">source on GitHub</a></p>{{end}}
 
 <section class="tiles" aria-label="Key performance indicators">
   <div class="tile"><div class="v">{{.ManagedKeys}}</div><div class="l">keys under management<br><span class="sub">{{.AuthorizedKeys}} authorized in total</span></div></div>

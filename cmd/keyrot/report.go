@@ -14,7 +14,7 @@ import (
 )
 
 func newReportCmd(g *globalOpts) *cobra.Command {
-	var out string
+	var out, note string
 	cmd := &cobra.Command{
 		Use:   "report",
 		Short: "Generate a static HTML KPI report (live scan + audit log)",
@@ -52,6 +52,7 @@ incidents.`,
 				fmt.Fprintf(cmd.ErrOrStderr(), "warning: skipped %d malformed audit log line(s)\n", bad)
 			}
 			d := report.Build(inv.Policy, inv, obs, findings, events, now)
+			d.Note = note
 
 			tmp := out + ".tmp"
 			f, err := os.Create(tmp)
@@ -75,6 +76,7 @@ incidents.`,
 		},
 	}
 	cmd.Flags().StringVarP(&out, "out", "o", "report.html", "output file")
+	cmd.Flags().StringVar(&note, "note", "", "banner text shown under the title (e.g. provenance of an example report)")
 	return cmd
 }
 

@@ -29,6 +29,7 @@ var AgeBuckets = []string{"0–30 days", "31–90 days", "90+ days"}
 type Data struct {
 	GeneratedAt time.Time
 	Policy      inventory.Policy
+	Note        string // optional banner text (e.g. "example report generated in CI")
 
 	// Headline KPIs
 	ManagedKeys       int // keys keyrot authenticates with (one per reachable endpoint)
