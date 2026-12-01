@@ -55,6 +55,15 @@ jobs:
       - name: Integration tests (audit, zero-downtime rotation, rollback drill)
         run: make test-integration
 
+      - name: Ansible rotation (check mode, then real) against a fresh lab
+        run: |
+          pipx install ansible-core
+          ansible-galaxy collection install ansible.posix
+          make lab-bootstrap
+          make ansible-check
+          make ansible-rotate
+          ./bin/keyrot scan --all
+
       - name: Upload audit log
         if: always()
         uses: actions/upload-artifact@v7

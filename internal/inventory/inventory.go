@@ -40,6 +40,9 @@ type Endpoint struct {
 	Vendor  string `yaml:"vendor"`
 	Contact string `yaml:"contact"`
 
+	// RotationWindow restricts when keyrot may rotate this endpoint (empty = any time).
+	RotationWindow Window `yaml:"rotation_window"`
+
 	// ExtraAuthorizedKeys are keys that are legitimately present on the endpoint but not managed
 	// by keyrot (e.g. the vendor's own monitoring key). Anything else that is not keyrot's current
 	// key for this endpoint is reported as UNKNOWN_KEY.
@@ -161,6 +164,9 @@ func (inv *Inventory) validate() error {
 		}
 		if e.Port < 1 || e.Port > 65535 {
 			errs = append(errs, fmt.Errorf("%s: port %d out of range", where, e.Port))
+		}
+		if err := e.RotationWindow.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", where, err))
 		}
 	}
 	return errors.Join(errs...)

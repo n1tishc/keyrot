@@ -53,6 +53,28 @@ lab-reset: ## Destroy lab volumes, client keys and keyrot state, then start fres
 lab-logs: ## Tail sshd logs from all vendors
 	$(COMPOSE) logs -f --tail=50
 
+# ---------------------------------------------------------------- scenarios
+.PHONY: rotate-all
+rotate-all: build ## Rotate every endpoint (concurrency 2, respects rotation windows)
+	./$(BIN) rotate --all --concurrency 2
+
+.PHONY: ansible-check
+ansible-check: ## Ansible rotation in --check mode (no changes)
+	cd ansible && ansible-playbook rotate.yml --check
+
+.PHONY: ansible-rotate
+ansible-rotate: ## Rotate every vendor with the Ansible playbook
+	cd ansible && ansible-playbook rotate.yml
+
+.PHONY: break-vendor-c
+break-vendor-c: ## Fault injection: chmod 777 vendor-c's ~/.ssh so sshd StrictModes rejects all keys
+	docker exec -u svc_edt keyrot-vendor-c chmod 777 /config/.ssh
+	@echo "vendor-c: ~/.ssh is now 0777 (no restart: the image's init would silently repair it)"
+
+.PHONY: fix-vendor-c
+fix-vendor-c: ## Undo break-vendor-c (chmod 700 ~/.ssh)
+	docker exec -u svc_edt keyrot-vendor-c chmod 700 /config/.ssh
+
 .PHONY: clean
 clean: ## Remove build output
 	rm -rf bin

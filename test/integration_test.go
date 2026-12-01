@@ -209,7 +209,7 @@ func TestRotateRollbackDrill(t *testing.T) {
 	before := authorizedKeys(t, inv, "vendor-b")
 	oldTarget, _ := os.Readlink(inv.CurrentKeyPath(e))
 
-	r := keyrot(t, "rotate", "--host", "vendor-b", "--grace", "0", "--drill-fail-at", "VERIFY_REVOKED", "--json")
+	r := keyrot(t, "rotate", "--host", "vendor-b", "--force", "--grace", "0", "--drill-fail-at", "VERIFY_REVOKED", "--json")
 	if r.code != 1 {
 		t.Fatalf("drill exit = %d, want 1\n%s%s", r.code, r.stdout, r.stderr)
 	}
@@ -246,5 +246,39 @@ func TestEveryRotationStepIsAuditLogged(t *testing.T) {
 		if !bytes.Contains(data, []byte(`"action":"`+action+`"`)) {
 			t.Errorf("audit log has no %s event", action)
 		}
+	}
+}
+
+// One broken vendor must not block the others, and must fail cleanly with a diagnosable kind.
+func TestBatchRotationIsolatesFailures(t *testing.T) {
+	resetLab(t)
+	if out, err := exec.Command("docker", "exec", "-u", "svc_edt", "keyrot-vendor-c", "chmod", "777", "/config/.ssh").CombinedOutput(); err != nil {
+		t.Fatalf("break vendor-c: %v %s", err, out)
+	}
+	t.Cleanup(func() { resetLab(t) })
+
+	r := keyrot(t, "rotate", "--all", "--force", "--concurrency", "3", "--grace", "0", "--json")
+	if r.code != 1 {
+		t.Fatalf("exit = %d, want 1\n%s%s", r.code, r.stdout, r.stderr)
+	}
+	var results []struct {
+		Endpoint   string `json:"endpoint"`
+		Status     string `json:"status"`
+		FailedStep string `json:"failed_step"`
+		ErrorKind  string `json:"error_kind"`
+		RolledBack bool   `json:"rolled_back"`
+	}
+	if err := json.Unmarshal([]byte(r.stdout), &results); err != nil {
+		t.Fatalf("%v\n%s", err, r.stdout)
+	}
+	got := map[string]string{}
+	for _, res := range results {
+		got[res.Endpoint] = res.Status
+		if res.Endpoint == "vendor-c" && (res.FailedStep != "PREFLIGHT" || res.ErrorKind != sshx.KindAuthFailed) {
+			t.Errorf("vendor-c: %+v, want PREFLIGHT/AUTH_FAILED", res)
+		}
+	}
+	if got["vendor-a"] != "success" || got["vendor-b"] != "success" || got["vendor-c"] != "failed" {
+		t.Fatalf("statuses = %v", got)
 	}
 }

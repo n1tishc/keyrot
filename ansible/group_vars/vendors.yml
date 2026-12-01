@@ -1,0 +1,18 @@
+# Shared with the keyrot CLI: same key store, same pinned host keys, same audit log.
+repo_root: "{{ playbook_dir }}/.."
+keys_dir: "{{ repo_root }}/lab/.keys"
+audit_log: "{{ repo_root }}/.keyrot/audit.log.jsonl"
+
+# Ansible connects with whatever key <endpoint>.current points at - exactly like a transfer job.
+ansible_ssh_private_key_file: "{{ keys_dir }}/{{ inventory_hostname }}.current"
+
+# Strict host key checking against the out-of-band pinned known_hosts. Never "accept-new".
+ssh_strict_args: >-
+  -o UserKnownHostsFile={{ keys_dir }}/known_hosts
+  -o StrictHostKeyChecking=yes
+  -o IdentitiesOnly=yes
+  -o BatchMode=yes
+ansible_ssh_common_args: "{{ ssh_strict_args }}"
+
+# Pause between cutover and revoke for in-flight jobs (same idea as keyrot --grace).
+grace_seconds: 2

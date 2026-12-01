@@ -14,7 +14,7 @@ against a local lab of three vendor SFTP servers.
 
 ## Quick start
 
-Requirements: Go 1.27+, Docker (with Compose v2), `ssh-keygen`, `make`.
+Requirements: Go 1.27+, Docker (with Compose v2), `ssh-keygen`, `make`; for the Ansible path, `ansible-core` + `ansible-galaxy collection install ansible.posix`.
 
 ```bash
 make lab-up          # 3 vendor SFTP containers + seeded keys + pinned known_hosts
@@ -96,6 +96,35 @@ the client, discard the new key, re-verify the old key). Rehearse it against a l
 #  ROLLBACK        ok    authorized_keys restored; client key pointer restored; new key discarded; old key verified (auth + transfer)
 ```
 
+### Fleet rotation, rotation windows and failure isolation
+
+```bash
+make break-vendor-c                       # chmod 777 ~/.ssh on vendor-c -> sshd StrictModes rejects all keys
+./bin/keyrot rotate --all --concurrency 2
+```
+
+```
+SUMMARY
+ENDPOINT  STATUS   DURATION  DETAIL
+vendor-a  SUCCESS  2.22s     SHA256:JMqUMdQpzTR1… → SHA256:3ug/81iNxsQ7…
+vendor-b  SKIPPED  -         outside rotation window (Sat,Sun 02:00-06:00 America/Chicago); now Tue 14:45 CST
+vendor-c  FAILED   40ms      at PREFLIGHT [AUTH_FAILED], no changes made
+
+1 succeeded, 1 failed, 1 skipped
+```
+
+The full investigation (`ssh -vvv` → sshd log → root cause → fix → preventive actions) is in the
+[RUNBOOK RCA](docs/RUNBOOK.md#rca-vendor-c-auth-failure).
+
+**Ansible-native alternative:** [`ansible/rotate.yml`](ansible/rotate.yml) runs the same
+stage → verify → cutover → revoke → verify flow with `ansible.posix.authorized_key`, per-host
+`block`/`rescue` rollback, `--check` support, and the same JSONL audit log:
+
+```bash
+make ansible-check     # ansible-playbook rotate.yml --check
+make ansible-rotate
+```
+
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the state machine, why the overlap period makes
 this zero-downtime, and how rollback can still reach the server after the old key is revoked.
 
@@ -122,6 +151,9 @@ this zero-downtime, and how rollback can still reach the server after the old ke
 | `make lab-logs`     | follow sshd logs                                                     |
 | `make test`         | unit tests                                                           |
 | `make test-integration` | integration tests against the running lab (zero-downtime + rollback drill) |
+| `make rotate-all`   | `keyrot rotate --all --concurrency 2`                                |
+| `make ansible-check` / `ansible-rotate` | Ansible rotation (dry run / real)                |
+| `make break-vendor-c` / `fix-vendor-c` | inject / repair the StrictModes fault on vendor-c  |
 
 ## Design decisions
 
@@ -145,7 +177,7 @@ this zero-downtime, and how rollback can still reach the server after the old ke
 - [x] Slice 0 – walking skeleton: lab + `keyrot scan --host`
 - [x] Slice 1 – inventory + policy audit
 - [x] Slice 2 – zero-downtime rotation with rollback
-- [ ] Slice 3 – batch rotation, Ansible, failure handling + RCA
+- [x] Slice 3 – batch rotation, Ansible, failure handling + RCA
 - [ ] Slice 4 – host key change detection
 - [ ] Slice 5 – KPI report
 - [ ] Slice 6 – AWS Transfer Family (optional)

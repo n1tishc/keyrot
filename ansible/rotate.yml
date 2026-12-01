@@ -1,0 +1,259 @@
+# Fleet-wide SSH client key rotation - the Ansible-native alternative to `keyrot rotate --all`.
+#
+#   cd ansible && ansible-playbook rotate.yml            # rotate every vendor (forks=2)
+#   cd ansible && ansible-playbook rotate.yml --check    # dry run: shows what would change
+#   cd ansible && ansible-playbook rotate.yml -l vendor-a
+#
+# Same lifecycle as the CLI: preflight -> generate -> stage (overlap) -> verify new key by SFTP
+# round trip -> cutover -> grace -> revoke -> verify old key rejected. A failure on one vendor runs
+# that vendor's `rescue` (rollback) and does not affect the others.
+#
+# Not implemented here (CLI only): rotation windows, baseline transfer check, rollback drills.
+- name: Rotate SFTP client keys
+  hosts: vendors
+  gather_facts: true
+  gather_subset: [min]
+
+  vars:
+    # run_id/today are pinned once by set_fact below: play vars are re-templated on every use,
+    # so a now()-based var would yield a different key path in every task.
+    remote_ak: "{{ ansible_env.HOME }}/.ssh/authorized_keys"
+    remote_backup: "{{ remote_ak }}.ansible-bak-{{ run_id }}"
+    pointer: "{{ keys_dir }}/{{ inventory_hostname }}.current"
+    new_key: "{{ keys_dir }}/{{ inventory_hostname }}/{{ 'checkmode_' if ansible_check_mode else '' }}id_ed25519_{{ run_id }}"
+    ssh_base: "-p {{ ansible_port }} {{ ssh_strict_args }} {{ ansible_user }}@{{ ansible_host }}"
+
+  tasks:
+    # ------------------------------------------------------------------ preflight
+    - name: Pin the run id and date for this run
+      ansible.builtin.set_fact:
+        run_id: "ansible-{{ now(utc=true).strftime('%Y%m%dT%H%M%SZ') }}"
+        today: "{{ now(utc=true).strftime('%Y-%m-%d') }}"
+
+    - name: Resolve the current client key (<endpoint>.current)
+      ansible.builtin.stat:
+        path: "{{ pointer }}"
+        follow: false
+      delegate_to: localhost
+      register: current
+
+    - name: Fail if the pointer is missing
+      ansible.builtin.assert:
+        that: current.stat.islnk | default(false)
+        fail_msg: "{{ pointer }} is not a symlink - run lab/bootstrap.sh"
+
+    - name: Remember the old key
+      ansible.builtin.set_fact:
+        old_key: "{{ current.stat.lnk_source }}"
+        old_link_target: "{{ current.stat.lnk_target }}"
+
+    - name: Fingerprint the old key
+      ansible.builtin.command: ssh-keygen -lf {{ old_key | quote }}
+      delegate_to: localhost
+      changed_when: false
+      check_mode: false
+      register: old_fp_out
+
+    - name: Read the old public key
+      ansible.builtin.command: ssh-keygen -y -f {{ old_key | quote }}
+      delegate_to: localhost
+      changed_when: false
+      check_mode: false
+      register: old_pub_out
+
+    - name: Rotate with rollback
+      block:
+        - name: Preflight - stat the paths sshd StrictModes checks
+          ansible.builtin.stat:
+            path: "{{ item }}"
+          loop:
+            - "{{ ansible_env.HOME }}"
+            - "{{ ansible_env.HOME }}/.ssh"
+            - "{{ remote_ak }}"
+          register: perms
+
+        - name: Preflight - refuse to rotate if any of them is group/world-writable
+          ansible.builtin.assert:
+            # 0o020 (group write) = 16, 0o002 (other write) = 2
+            that:
+              - (item.stat.mode | int(base=8)) // 16 % 2 == 0
+              - (item.stat.mode | int(base=8)) // 2 % 2 == 0
+            fail_msg: "{{ item.item }} is mode {{ item.stat.mode }}; sshd StrictModes would reject every key (chmod go-w)"
+            quiet: true
+          loop: "{{ perms.results }}"
+          loop_control:
+            label: "{{ item.item }} {{ item.stat.mode }}"
+
+        # ---------------------------------------------------------------- backup + generate
+        - name: Back up authorized_keys on the vendor
+          ansible.builtin.copy:
+            src: "{{ remote_ak }}"
+            dest: "{{ remote_backup }}"
+            remote_src: true
+            mode: "0600"
+
+        - name: Mark backup taken (rollback restores only what was changed)
+          ansible.builtin.set_fact:
+            backup_done: true
+
+        - name: Generate a new ed25519 key (local; throwaway key in check mode)
+          ansible.builtin.command: >-
+            ssh-keygen -q -t ed25519 -N ''
+            -C 'keyrot created={{ today }} host={{ inventory_hostname }} via=ansible'
+            -f {{ new_key | quote }}
+          args:
+            creates: "{{ new_key }}"
+          delegate_to: localhost
+          check_mode: false
+
+        - name: Load the new public key and fingerprints
+          ansible.builtin.set_fact:
+            new_pub: "{{ lookup('ansible.builtin.file', new_key + '.pub') }}"
+            new_fp: "{{ lookup('ansible.builtin.pipe', 'ssh-keygen -lf ' + (new_key | quote)).split()[1] }}"
+            old_fp: "{{ old_fp_out.stdout.split()[1] }}"
+            old_pub: "{{ old_pub_out.stdout }}"
+
+        # ---------------------------------------------------------------- stage (overlap)
+        - name: STAGE - authorize the new key alongside the old one
+          ansible.posix.authorized_key:
+            user: "{{ ansible_user }}"
+            key: "{{ new_pub }}"
+            state: present
+            manage_dir: false
+
+        - name: VERIFY_NEW - SFTP upload/download/compare with the NEW key
+          ansible.builtin.shell: |
+            set -euo pipefail
+            tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+            head -c 65536 /dev/urandom > "$tmp/payload"
+            name=".ansible-verify-{{ run_id }}"
+            sftp -q -b - -i {{ new_key | quote }} -P {{ ansible_port }} {{ ssh_strict_args }} \
+              {{ ansible_user }}@{{ ansible_host }} <<SFTP
+            put $tmp/payload upload/$name
+            get upload/$name $tmp/back
+            rm upload/$name
+            SFTP
+            cmp -s "$tmp/payload" "$tmp/back"
+            shasum -a 256 "$tmp/back" 2>/dev/null || sha256sum "$tmp/back"
+          args:
+            executable: /bin/bash
+          delegate_to: localhost
+          changed_when: false
+          when: not ansible_check_mode
+
+        # ---------------------------------------------------------------- cutover
+        - name: CUTOVER - repoint <endpoint>.current at the new key
+          ansible.builtin.file:
+            src: "{{ inventory_hostname }}/{{ new_key | basename }}"
+            dest: "{{ pointer }}"
+            state: link
+            force: true
+          delegate_to: localhost
+          register: cutover
+
+        - name: Grace period for in-flight jobs
+          ansible.builtin.wait_for:
+            timeout: "{{ grace_seconds }}"
+          delegate_to: localhost
+          when: not ansible_check_mode
+
+        # ---------------------------------------------------------------- revoke
+        - name: REVOKE - remove the old key
+          ansible.posix.authorized_key:
+            user: "{{ ansible_user }}"
+            key: "{{ old_pub }}"
+            state: absent
+            manage_dir: false
+
+        - name: VERIFY_REVOKED - the OLD key must now be rejected
+          ansible.builtin.command: ssh -i {{ old_key | quote }} {{ ssh_base }} true
+          delegate_to: localhost
+          register: old_try
+          changed_when: false
+          failed_when: old_try.rc == 0 or 'Permission denied' not in old_try.stderr
+          when: not ansible_check_mode
+
+        - name: VERIFY_REVOKED - the NEW key must still work
+          ansible.builtin.command: ssh -i {{ new_key | quote }} {{ ssh_base }} true
+          delegate_to: localhost
+          changed_when: false
+          when: not ansible_check_mode
+
+        - name: Record success
+          ansible.builtin.set_fact:
+            rotation_result: ok
+
+      rescue:
+        # ---------------------------------------------------------------- rollback
+        - name: ROLLBACK - restore authorized_keys from the backup
+          ansible.builtin.copy:
+            src: "{{ remote_backup }}"
+            dest: "{{ remote_ak }}"
+            remote_src: true
+            mode: "0600"
+          when: backup_done | default(false)
+
+        - name: ROLLBACK - repoint the client at the old key
+          ansible.builtin.file:
+            src: "{{ old_link_target }}"
+            dest: "{{ pointer }}"
+            state: link
+            force: true
+          delegate_to: localhost
+          when: cutover is defined and cutover is changed
+
+        - name: ROLLBACK - discard the new key
+          ansible.builtin.file:
+            path: "{{ item }}"
+            state: absent
+          loop: ["{{ new_key }}", "{{ new_key }}.pub"]
+          delegate_to: localhost
+          when: backup_done | default(false)
+
+        - name: ROLLBACK - old key must work again
+          ansible.builtin.command: ssh -i {{ old_key | quote }} {{ ssh_base }} true
+          delegate_to: localhost
+          changed_when: false
+          when: not ansible_check_mode and (backup_done | default(false))
+
+        - name: Record failure
+          ansible.builtin.set_fact:
+            rotation_result: failed
+            rotation_error: "{{ ansible_failed_result.msg | default('task failed') }} (task: {{ ansible_failed_task.name | default('?') }})"
+
+      always:
+        - name: Remove the throwaway check-mode key
+          ansible.builtin.file:
+            path: "{{ item }}"
+            state: absent
+          loop: ["{{ new_key }}", "{{ new_key }}.pub"]
+          delegate_to: localhost
+          check_mode: false
+          when: ansible_check_mode
+
+        - name: Append to the keyrot JSONL audit log
+          ansible.builtin.lineinfile:
+            path: "{{ audit_log }}"
+            create: true
+            mode: "0600"
+            line: >-
+              {{ {'ts': now(utc=true).strftime('%Y-%m-%dT%H:%M:%SZ'),
+                  'run_id': run_id,
+                  'host': inventory_hostname,
+                  'account': ansible_user,
+                  'action': 'ROTATE_COMPLETE' if rotation_result | default('') == 'ok' else 'ROTATE_FAILED',
+                  'old_fingerprint': old_fp_out.stdout.split()[1],
+                  'new_fingerprint': new_fp | default(''),
+                  'result': rotation_result | default('failed'),
+                  'error': rotation_error | default(''),
+                  'details': {'tool': 'ansible'}} | to_json }}
+          delegate_to: localhost
+          throttle: 1
+          when: not ansible_check_mode
+
+    - name: Fail the host if its rotation was rolled back (keeps it red in the recap)
+      ansible.builtin.fail:
+        msg: >-
+          rotation failed{{ ' and was rolled back' if backup_done | default(false) else ' at preflight; no changes were made' }}:
+          {{ rotation_error }}
+      when: rotation_result | default('') == 'failed'

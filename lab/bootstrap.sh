@@ -104,7 +104,7 @@ for v in "${VENDORS[@]}"; do
   } | vexec "$v" 'umask 077 && cat > /config/.ssh/authorized_keys.seed \
                   && mv -f /config/.ssh/authorized_keys.seed /config/.ssh/authorized_keys \
                   && chmod 600 /config/.ssh/authorized_keys \
-                  && rm -f /config/.ssh/authorized_keys.bak.* /config/.ssh/*.keyrot.tmp'
+                  && rm -f /config/.ssh/authorized_keys.*-bak-* /config/.ssh/*.keyrot.tmp'
 
   # Upload area used by transfer verification.
   vexec "$v" 'mkdir -p /config/upload && chmod 755 /config/upload'

@@ -1,12 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"io"
 	"path/filepath"
+	"strings"
+	"sync"
+	"text/tabwriter"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -19,52 +23,68 @@ import (
 )
 
 type rotateOpts struct {
-	host    string
-	account string
-	dryRun  bool
-	grace   time.Duration
-	asJSON  bool
-	failAt  string
+	host        string
+	all         bool
+	account     string
+	dryRun      bool
+	force       bool
+	concurrency int
+	grace       time.Duration
+	asJSON      bool
+	failAt      string
 }
 
 func newRotateCmd(g *globalOpts) *cobra.Command {
 	o := &rotateOpts{}
 	cmd := &cobra.Command{
-		Use:   "rotate --host <endpoint>",
+		Use:   "rotate (--host <endpoint> | --all)",
 		Short: "Zero-downtime client key rotation: generate, stage, verify, cut over, revoke, verify",
 		Long: `rotate replaces the client key for an endpoint without any window in which transfers fail:
 
-  PREFLIGHT       control session with the current key; StrictModes permission check; backup
+  PREFLIGHT       control session with the current key; StrictModes permission check;
+                  baseline transfer; authorized_keys snapshot
   GENERATE        new ed25519 key
-  STAGE           append new public key (old + new both valid: the overlap period)
+  STAGE           backup, then append new public key (old + new both valid: the overlap period)
   VERIFY_NEW      SFTP upload/download/SHA-256 round trip with the NEW key
   CUTOVER         atomically repoint <endpoint>.current to the new key
   REVOKE          remove the old public key (after --grace)
   VERIFY_REVOKED  old key must be REJECTED, new key must still transfer
 
 Any failure after PREFLIGHT rolls back: authorized_keys restored from the snapshot, client
-pointer restored, new key discarded, old key re-verified. Every step goes to the JSONL audit log.`,
+pointer restored, new key discarded, old key re-verified. Every step goes to the JSONL audit log.
+
+With --all, endpoints rotate in parallel (--concurrency) and independently: one vendor failing
+never blocks or rolls back another. Endpoints outside their rotation_window are skipped unless
+--force. Exit code is 1 if any endpoint failed.`,
 		Example: `  keyrot rotate --host vendor-a --dry-run
-  keyrot rotate --host vendor-a --account svc_edt`,
+  keyrot rotate --host vendor-a --account svc_edt
+  keyrot rotate --all --concurrency 2`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if o.host == "" {
-				return fmt.Errorf("--host is required")
-			}
-			inv, err := g.loadInventory()
-			if err != nil {
-				return err
-			}
-			e, err := inv.Endpoint(o.host)
-			if err != nil {
-				return err
+			if (o.host == "") == !o.all {
+				return fmt.Errorf("specify exactly one of --host or --all")
 			}
 			switch rotate.Step(o.failAt) {
 			case "", rotate.StepStage, rotate.StepVerifyNew, rotate.StepCutover, rotate.StepRevoke, rotate.StepVerifyRevoked:
 			default:
 				return fmt.Errorf("--drill-fail-at: unknown step %q", o.failAt)
 			}
-			if o.account != "" && o.account != e.Account {
-				return fmt.Errorf("endpoint %s is configured for account %q, not %q", e.Name, e.Account, o.account)
+			if o.concurrency < 1 {
+				o.concurrency = 1
+			}
+			inv, err := g.loadInventory()
+			if err != nil {
+				return err
+			}
+			endpoints, err := selectEndpoints(inv, o.host, o.all)
+			if err != nil {
+				return err
+			}
+			if o.account != "" {
+				for _, e := range endpoints {
+					if e.Account != o.account {
+						return fmt.Errorf("endpoint %s is configured for account %q, not %q", e.Name, e.Account, o.account)
+					}
+				}
 			}
 			lg, err := openEventLog(inv)
 			if err != nil {
@@ -76,26 +96,45 @@ pointer restored, new key discarded, old key re-verified. Every step goes to the
 			if o.asJSON {
 				progress = cmd.ErrOrStderr()
 			}
-			fmt.Fprintf(progress, "rotate %s (%s@%s)%s\n", e.Name, e.Account, e.Addr(), map[bool]string{true: "  [dry run]"}[o.dryRun])
-			res := runRotation(cmd.Context(), g, inv, e, lg, o, newRunID(), progress)
+			results := rotateMany(cmd.Context(), g, inv, endpoints, lg, o, progress)
 
+			w := cmd.OutOrStdout()
 			if o.asJSON {
-				enc := json.NewEncoder(cmd.OutOrStdout())
+				enc := json.NewEncoder(w)
 				enc.SetIndent("", "  ")
-				_ = enc.Encode(res)
+				var v any = results
+				if !o.all {
+					v = results[0]
+				}
+				_ = enc.Encode(v)
 			} else {
-				printRotationResult(cmd.OutOrStdout(), res)
+				for _, r := range results {
+					printRotationResult(w, r)
+				}
+				if o.all {
+					printRotationSummary(w, results)
+				}
 			}
-			if res.Status == rotate.StatusFailed {
+			failed := 0
+			for _, r := range results {
+				switch r.Status {
+				case rotate.StatusFailed:
+					failed++
+				case rotate.StatusSuccess:
+					e, _ := inv.Endpoint(r.Endpoint)
+					refreshInventory(cmd.Context(), g, inv, e)
+				}
+			}
+			if failed > 0 {
 				return &exitError{code: 1, err: fmt.Errorf("")}
-			}
-			if res.Status == rotate.StatusSuccess {
-				refreshInventory(cmd.Context(), g, inv, e)
 			}
 			return nil
 		},
 	}
 	cmd.Flags().StringVar(&o.host, "host", "", "endpoint name from the inventory")
+	cmd.Flags().BoolVar(&o.all, "all", false, "rotate every endpoint in the inventory")
+	cmd.Flags().IntVar(&o.concurrency, "concurrency", 2, "with --all: endpoints rotated in parallel")
+	cmd.Flags().BoolVar(&o.force, "force", false, "rotate even outside the endpoint's rotation_window")
 	cmd.Flags().StringVar(&o.account, "account", "", "assert the remote account (must match inventory)")
 	cmd.Flags().BoolVar(&o.dryRun, "dry-run", false, "run read-only preflight and print the plan; change nothing")
 	cmd.Flags().DurationVar(&o.grace, "grace", 2*time.Second, "pause between cutover and revoke for in-flight jobs")
@@ -103,6 +142,41 @@ pointer restored, new key discarded, old key re-verified. Every step goes to the
 	cmd.Flags().StringVar(&o.failAt, "drill-fail-at", "",
 		"rollback drill: inject a failure right after STEP really executes (STAGE|VERIFY_NEW|CUTOVER|REVOKE|VERIFY_REVOKED)")
 	return cmd
+}
+
+// rotateMany rotates endpoints with bounded concurrency. Each endpoint is fully independent:
+// its own control session, snapshot, rollback and audit events.
+func rotateMany(ctx context.Context, g *globalOpts, inv *inventory.Inventory, endpoints []inventory.Endpoint,
+	lg *eventlog.Logger, o *rotateOpts, progress io.Writer) []rotate.Result {
+	results := make([]rotate.Result, len(endpoints))
+	sem := make(chan struct{}, o.concurrency)
+	var mu sync.Mutex // serialises progress lines from concurrent rotations
+	var wg sync.WaitGroup
+	batch := len(endpoints) > 1
+	for i, e := range endpoints {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			runID := newRunID()
+			if ok, reason := e.RotationWindow.Allows(time.Now()); !ok && !o.force && !o.dryRun {
+				results[i] = rotate.Result{Endpoint: e.Name, Account: e.Account, RunID: runID,
+					Status: rotate.StatusSkipped, SkipReason: reason, Started: time.Now().UTC(), Steps: []rotate.StepRecord{}}
+				_ = lg.Log(eventlog.Event{RunID: runID, Host: e.Name, Account: e.Account, Action: "ROTATE_SKIPPED",
+					Result: eventlog.ResultSkipped, Details: map[string]string{"reason": reason}})
+				return
+			}
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			var out io.Writer = progress
+			if batch {
+				out = &linePrefixer{w: progress, mu: &mu, prefix: fmt.Sprintf("[%s] ", e.Name)}
+			}
+			fmt.Fprintf(out, "rotate %s (%s@%s)%s\n", e.Name, e.Account, e.Addr(), map[bool]string{true: "  [dry run]"}[o.dryRun])
+			results[i] = runRotation(ctx, g, inv, e, lg, o, runID, out)
+		}()
+	}
+	wg.Wait()
+	return results
 }
 
 func runRotation(ctx context.Context, g *globalOpts, inv *inventory.Inventory, e inventory.Endpoint,
@@ -152,6 +226,75 @@ func printRotationResult(w io.Writer, r rotate.Result) {
 		}
 	case rotate.StatusSkipped:
 		fmt.Fprintf(w, "SKIPPED  %s: %s\n", r.Endpoint, r.SkipReason)
+	}
+}
+
+func printRotationSummary(w io.Writer, results []rotate.Result) {
+	counts := map[rotate.Status]int{}
+	fmt.Fprintln(w, "\nSUMMARY")
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "ENDPOINT\tSTATUS\tDURATION\tDETAIL")
+	for _, r := range results {
+		counts[r.Status]++
+		detail := ""
+		switch r.Status {
+		case rotate.StatusSuccess:
+			detail = fmt.Sprintf("%s → %s", shortFP(r.OldFingerprint), shortFP(r.NewFingerprint))
+		case rotate.StatusFailed:
+			detail = fmt.Sprintf("at %s", r.FailedStep)
+			if r.ErrorKind != "" && r.ErrorKind != sshx.KindError {
+				detail += " [" + r.ErrorKind + "]"
+			}
+			switch {
+			case r.RolledBack:
+				detail += ", rolled back"
+			case r.RollbackError != "":
+				detail += ", ROLLBACK FAILED"
+			default:
+				detail += ", no changes made"
+			}
+		case rotate.StatusSkipped:
+			detail = r.SkipReason
+		case rotate.StatusPlanned:
+			detail = "dry run"
+		}
+		dur := "-"
+		if r.Duration > 0 {
+			dur = r.Duration.Round(10 * time.Millisecond).String()
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", r.Endpoint, strings.ToUpper(string(r.Status)), dur, detail)
+	}
+	_ = tw.Flush()
+	fmt.Fprintf(w, "\n%d succeeded, %d failed, %d skipped", counts[rotate.StatusSuccess], counts[rotate.StatusFailed], counts[rotate.StatusSkipped])
+	if counts[rotate.StatusPlanned] > 0 {
+		fmt.Fprintf(w, ", %d planned", counts[rotate.StatusPlanned])
+	}
+	fmt.Fprintln(w)
+}
+
+// linePrefixer prefixes each complete line with the endpoint name and writes it atomically,
+// so concurrent rotations produce readable interleaved output.
+type linePrefixer struct {
+	w      io.Writer
+	mu     *sync.Mutex
+	prefix string
+	buf    []byte
+}
+
+func (p *linePrefixer) Write(b []byte) (int, error) {
+	p.buf = append(p.buf, b...)
+	for {
+		i := bytes.IndexByte(p.buf, '\n')
+		if i < 0 {
+			return len(b), nil
+		}
+		p.mu.Lock()
+		_, err := fmt.Fprintf(p.w, "%s%s\n", p.prefix, p.buf[:i])
+		p.mu.Unlock()
+		p.buf = p.buf[i+1:]
+		if err != nil {
+			return len(b), err
+		}
 	}
 }
 

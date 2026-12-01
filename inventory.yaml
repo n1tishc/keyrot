@@ -27,6 +27,7 @@ endpoints:
     account: svc_edt
     vendor: Acme Freight
     contact: edi-ops@acme-freight.example
+    # no rotation_window: may be rotated any time
 
   - name: vendor-b
     host: localhost
@@ -34,6 +35,11 @@ endpoints:
     account: svc_edt
     vendor: Borealis Bank
     contact: sftp-support@borealis-bank.example
+    rotation_window:            # bank change freeze: weekend nights only (keyrot skips otherwise; --force overrides)
+      days: [Sat, Sun]
+      start: "02:00"
+      end: "06:00"
+      timezone: America/Chicago
 
   - name: vendor-c
     host: localhost
@@ -41,3 +47,7 @@ endpoints:
     account: svc_edt
     vendor: Cobalt Health
     contact: integrations@cobalt-health.example
+    rotation_window:
+      start: "00:00"            # any day, any time - written out explicitly for the example
+      end: "24:00"
+      timezone: UTC
