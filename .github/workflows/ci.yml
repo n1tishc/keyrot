@@ -1,0 +1,72 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    name: unit tests + lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # full history for the secrets check
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: No private key material in git history
+        run: |
+          set -euo pipefail
+          if git log --all -p | grep -E -- '-----BEGIN ([A-Z]+ )?PRIVATE KEY-----'; then
+            echo "::error::private key material found in git history"; exit 1
+          fi
+          if git ls-files | grep -E '(^|/)lab/\.keys/|\.pem$|(^|/)id_(rsa|ed25519|ecdsa)'; then
+            echo "::error::key files are tracked by git"; exit 1
+          fi
+
+      - run: make lint
+      - run: go test -race -coverprofile=coverage.out ./...
+      - run: go tool cover -func=coverage.out | tail -1
+
+  integration:
+    name: integration (docker compose lab)
+    runs-on: ubuntu-latest
+    needs: unit
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Start vendor lab
+        run: make lab-up
+
+      - name: Build
+        run: make build
+
+      - name: Integration tests (audit, zero-downtime rotation, rollback drill)
+        run: make test-integration
+
+      - name: Upload audit log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: keyrot-audit-log
+          path: .keyrot/audit.log.jsonl
+          if-no-files-found: ignore
+
+      - name: Lab logs on failure
+        if: failure()
+        run: docker compose -f lab/docker-compose.yml logs --no-color --tail=200
+
+      - name: Tear down
+        if: always()
+        run: docker compose -f lab/docker-compose.yml down -v

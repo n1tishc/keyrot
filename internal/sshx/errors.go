@@ -15,7 +15,12 @@ const (
 	KindUnreachable = "UNREACHABLE"
 	KindTimeout     = "TIMEOUT"
 	KindError       = "ERROR"
+	// KindInsecurePermissions: ~/.ssh or authorized_keys is group/world-writable (StrictModes).
+	KindInsecurePermissions = "INSECURE_PERMISSIONS"
 )
+
+// ErrInsecurePermissions is returned when sshd StrictModes would reject key auth for an account.
+var ErrInsecurePermissions = errors.New("insecure permissions")
 
 // ErrorKind classifies a connection/operation error for operators.
 func ErrorKind(err error) string {
@@ -28,6 +33,8 @@ func ErrorKind(err error) string {
 		return string(hk.Kind)
 	case errors.Is(err, ErrAuthFailed):
 		return KindAuthFailed
+	case errors.Is(err, ErrInsecurePermissions):
+		return KindInsecurePermissions
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, os.ErrDeadlineExceeded):
 		return KindTimeout
 	case errors.Is(err, syscall.ECONNREFUSED), errors.Is(err, syscall.EHOSTUNREACH), errors.Is(err, syscall.ENETUNREACH):

@@ -62,6 +62,43 @@ Summary: 8 violation(s), 1 warning(s)
 Policy lives in [`inventory.yaml`](inventory.yaml). The engine (`internal/audit`) is a pure function
 of policy + clock + observations, and is unit tested table-style.
 
+## Zero-downtime rotation
+
+```bash
+./bin/keyrot rotate --host vendor-a --dry-run              # read-only preflight + plan
+./bin/keyrot transfer --host vendor-a --duration 12s --interval 50ms &   # a "job" hammering the vendor
+./bin/keyrot rotate --host vendor-a --account svc_edt
+```
+
+```
+rotate vendor-a (svc_edt@localhost:2221)
+  PREFLIGHT       ok    current key SHA256:JMqU… works (baseline transfer ok); 435 bytes of authorized_keys snapshotted
+  GENERATE        ok    ssh-ed25519 SHA256:5yi+uWpP77yu+Gn1H/VrY2sUUDpdfVG2Sr2iNNLL7Xk
+  STAGE           ok    old + new keys both authorized (overlap); backup ~/.ssh/authorized_keys.keyrot-bak-… (remote), .keyrot/backups/… (local)
+  VERIFY_NEW      ok    65536 bytes round-tripped, sha256 5cc22fdb12f1…
+  CUTOVER         ok    client now uses the new key
+  (grace)         2s
+  REVOKE          ok    old key removed
+  VERIFY_REVOKED  ok    old key rejected; new key transferred 65536 bytes
+
+SUCCESS  vendor-a rotated in 2.178s
+
+# and from the transfer job running at the same time:
+transfers: 128 ok, 0 failed | SHA256:JMqUMdQpzTR1×23 | SHA256:5yi+uWpP77yu×105
+```
+
+Any failure after PREFLIGHT rolls back automatically (restore `authorized_keys` byte-for-byte, repoint
+the client, discard the new key, re-verify the old key). Rehearse it against a live server:
+
+```bash
+./bin/keyrot rotate --host vendor-b --drill-fail-at VERIFY_REVOKED
+#  VERIFY_REVOKED  FAIL  injected failure (rollback drill) after VERIFY_REVOKED completed
+#  ROLLBACK        ok    authorized_keys restored; client key pointer restored; new key discarded; old key verified (auth + transfer)
+```
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the state machine, why the overlap period makes
+this zero-downtime, and how rollback can still reach the server after the old key is revoked.
+
 ## The lab
 
 | Endpoint | Address          | Seeded client key | Deliberate problem                            |
@@ -84,6 +121,7 @@ of policy + clock + observations, and is unit tested table-style.
 | `make lab-down`     | stop the vendors                                                     |
 | `make lab-logs`     | follow sshd logs                                                     |
 | `make test`         | unit tests                                                           |
+| `make test-integration` | integration tests against the running lab (zero-downtime + rollback drill) |
 
 ## Design decisions
 
@@ -92,8 +130,13 @@ of policy + clock + observations, and is unit tested table-style.
   unpinned algorithm cannot masquerade as a "mismatch" (and vice versa). Mismatches are reported as
   `HOST_KEY_MISMATCH` with presented vs. pinned fingerprints. The only bypass is the explicit
   `--insecure-lab` flag.
-* **SFTP, not shell.** `authorized_keys` is read (and, from Slice 2, rewritten) over SFTP, because
-  real vendor accounts are usually SFTP-only and it enables atomic replace via `posix-rename`.
+* **SFTP, not shell.** `authorized_keys` is read and rewritten over SFTP, because real vendor
+  accounts are usually SFTP-only, and it enables atomic replace via `posix-rename`.
+* **Verify by transfer, not by login.** A key "works" when it can round-trip a file with a matching
+  SHA-256, and a revoked key "is revoked" only when the server *rejects* it at authentication.
+* **Rotation logic behind interfaces** (`Server`, `Prober`, `ClientKeys`), so every failure/rollback
+  path is unit tested with fakes, and the same state machine can drive other backends (e.g. AWS
+  Transfer Family's `ImportSshPublicKey` / `DeleteSshPublicKey`).
 * **Named volumes, not bind mounts** for vendor home directories, so sshd `StrictModes`
   ownership/permission checks behave identically on macOS and Linux CI.
 
@@ -101,7 +144,7 @@ of policy + clock + observations, and is unit tested table-style.
 
 - [x] Slice 0 – walking skeleton: lab + `keyrot scan --host`
 - [x] Slice 1 – inventory + policy audit
-- [ ] Slice 2 – zero-downtime rotation with rollback
+- [x] Slice 2 – zero-downtime rotation with rollback
 - [ ] Slice 3 – batch rotation, Ansible, failure handling + RCA
 - [ ] Slice 4 – host key change detection
 - [ ] Slice 5 – KPI report

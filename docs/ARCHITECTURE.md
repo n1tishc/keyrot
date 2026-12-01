@@ -1,0 +1,173 @@
+# keyrot architecture
+
+## Components
+
+```mermaid
+flowchart LR
+  subgraph client["EDT platform (keyrot side)"]
+    CLI["keyrot CLI<br/>cmd/keyrot"]
+    INV["inventory.yaml<br/>endpoints + policy"]
+    KEYS["lab/.keys/<br/>private keys + &lt;endpoint&gt;.current"]
+    KH["known_hosts<br/>pinned vendor host keys"]
+    DB[(".keyrot/keyrot.db<br/>SQLite key inventory")]
+    LOG[".keyrot/audit.log.jsonl<br/>append-only audit trail"]
+    JOB["transfer jobs<br/>(keyrot transfer)"]
+  end
+  subgraph vendors["External vendor SFTP endpoints"]
+    A["vendor-a :2221<br/>~/.ssh/authorized_keys"]
+    B["vendor-b :2222"]
+    C["vendor-c :2223"]
+  end
+  INV --> CLI
+  CLI -- "SSH + SFTP<br/>strict host key check" --> A & B & C
+  KH --> CLI
+  CLI --> DB & LOG
+  CLI -- "atomic symlink swap" --> KEYS
+  KEYS --> JOB
+  JOB -- "SFTP upload" --> A & B & C
+```
+
+| Package | Responsibility |
+|---|---|
+| `internal/inventory` | `inventory.yaml` parsing/validation; SQLite store (first_seen / last_seen / removal per key) |
+| `internal/sshx` | strict `known_hosts` dialing, error classification, `authorized_keys` parse/edit, atomic SFTP writes, transfer verification |
+| `internal/audit` | pure policy engine: `(policy, clock, observations) → findings` |
+| `internal/rotate` | rotation state machine behind three small interfaces (`Server`, `Prober`, `ClientKeys`) |
+| `internal/eventlog` | JSONL audit log (fsync per event) |
+
+## How SSH public key authentication works (and where keyrot touches it)
+
+1. **Transport + host authentication.** The client opens TCP, both sides negotiate algorithms and run
+   a key exchange. The server signs the exchange hash with its **host key**. The client checks that
+   host key against `known_hosts`. *This is the only thing stopping a man-in-the-middle*: without it,
+   an attacker could terminate the connection, accept any client key and receive the files.
+   keyrot pins `HostKeyAlgorithms` to the key types it holds and fails closed on mismatch.
+2. **User authentication.** The client offers its public key. The server (sshd) looks it up in the
+   account's `~/.ssh/authorized_keys` and, with `StrictModes yes`, first checks that the home
+   directory, `~/.ssh` and `authorized_keys` are not writable by group/other. If the key is listed
+   and the modes are sane, the server says "this key is acceptable".
+3. **Proof of possession.** The client signs the session identifier with the **private** key; the server
+   verifies the signature with the listed public key. The private key never leaves the client.
+
+**Host keys** identify servers (pinned in `known_hosts` on the client). **User keys** identify
+clients (listed in `authorized_keys` on the server). keyrot rotates user keys, and *watches* host keys.
+
+A **fingerprint** (`SHA256:…`) is the base64 SHA-256 hash of the public key's wire encoding. It is an
+identifier, not a strength measure: an RSA-1024 key has a fingerprint just as long as an ed25519 key,
+which is why audit reads the key material to get the bit length.
+
+**Why ed25519 over RSA-2048:** ~128-bit security vs ~112-bit; small fixed-size keys (68-char public
+key); deterministic signatures (no RNG failure mode at signing time); fast; no parameter choices to
+get wrong. RSA-3072+ is acceptable where a vendor's legacy stack can't do ed25519.
+
+## The rotation state machine
+
+```mermaid
+stateDiagram-v2
+  [*] --> PREFLIGHT
+  PREFLIGHT --> GENERATE: control session (old key) ok,<br/>perms ok, baseline transfer ok
+  PREFLIGHT --> FAILED_NO_CHANGE: auth / host key / perms / baseline fails
+  GENERATE --> STAGE
+  STAGE --> VERIFY_NEW: old + new both authorized
+  VERIFY_NEW --> CUTOVER: new key round-trips a file
+  CUTOVER --> GRACE: .current → new key (atomic)
+  GRACE --> REVOKE
+  REVOKE --> VERIFY_REVOKED
+  VERIFY_REVOKED --> SUCCESS: old key REJECTED,<br/>new key transfers
+  STAGE --> ROLLBACK: any failure
+  VERIFY_NEW --> ROLLBACK
+  CUTOVER --> ROLLBACK
+  REVOKE --> ROLLBACK
+  VERIFY_REVOKED --> ROLLBACK
+  ROLLBACK --> FAILED_ROLLED_BACK: snapshot restored,<br/>pointer restored, old key authenticates
+  ROLLBACK --> FAILED_MANUAL: restore impossible → backup paths reported
+```
+
+### Why the overlap period makes rotation zero-downtime
+
+The naive approach ("replace the key in `authorized_keys`, then switch the client") has a window where
+the server only knows the new key but jobs still present the old one, or vice versa. keyrot never
+creates that window:
+
+| Moment | Server accepts | Client uses | Transfers |
+|---|---|---|---|
+| before | old | old | ✅ |
+| after STAGE | **old + new** | old | ✅ |
+| after CUTOVER | old + new | **new** | ✅ |
+| during GRACE | old + new | new (stragglers: old) | ✅ |
+| after REVOKE | new | new | ✅ |
+
+Supporting details that each remove a smaller window:
+
+* **Atomic server-side writes.** `authorized_keys` is written to a temp file in the same directory,
+  `chmod`ed to the original mode, then `posix-rename`d over the original. sshd sees the old file or
+  the new file, never an empty or half-written one.
+* **Atomic client-side cutover.** `<endpoint>.current` is a symlink. keyrot creates a new symlink and
+  `rename(2)`s it over the old one, so a job reading the pointer never finds it missing.
+* **Grace period** (`--grace`, default 2s) between CUTOVER and REVOKE, for jobs that loaded the old key
+  just before cutover and have not yet authenticated. Sessions that are *already* authenticated are
+  unaffected by revocation: sshd only consults `authorized_keys` at authentication time.
+
+`make demo` and the CI integration test run `keyrot transfer` in a 50 ms loop during the rotation and
+assert **0 failed transfers** with a visible switch from the old fingerprint to the new one.
+
+### Verification is a transfer, not a login
+
+VERIFY_NEW doesn't stop at "the new key authenticated". It uploads 64 KiB of random data, downloads it,
+compares SHA-256 and deletes it, which is exactly what a production job needs to work. PREFLIGHT runs
+the same check with the *current* key first (the **baseline**). If the endpoint already can't transfer
+(full disk, unwritable upload directory), rotation stops before touching anything. Otherwise a
+pre-existing fault would be misdiagnosed as a rotation failure. This was found by testing with a
+read-only upload directory.
+
+### Rollback: what it restores, and how it can still reach the server
+
+On any failure from STAGE on, rollback:
+
+1. **Restores `authorized_keys` byte-for-byte** from the snapshot taken in PREFLIGHT (also saved as
+   `~/.ssh/authorized_keys.keyrot-bak-<run>` on the server and in `.keyrot/backups/` locally). It
+   restores the snapshot rather than "removing the new key", so anything else on the server
+   (vendor monitoring keys, options, comments) is untouched.
+2. **Repoints `<endpoint>.current`** at the old key (if cutover happened).
+3. **Discards the new private key** (it never went into service).
+4. **Verifies the old key authenticates** (and reports whether a transfer works too).
+
+The subtle part is *how* keyrot can still write to the server after REVOKE has already removed the
+old key. The **control session** is opened with the old key in PREFLIGHT and held open for the whole
+rotation. Revoking a key doesn't kill sessions that are already authenticated, so that session can
+always restore the file. If it has died anyway (network blip), rollback reconnects with the old key,
+then with the new key, whichever the server currently accepts.
+
+`--drill-fail-at <STEP>` injects a failure immediately *after* a step has really executed, so rollback
+can be rehearsed against a live server (the integration suite drills `VERIFY_REVOKED`, i.e. after
+the old key has really been revoked and verified rejected).
+
+### Audit trail
+
+Every step appends a line to `.keyrot/audit.log.jsonl` (fsynced, so it survives a crash
+mid-rotation):
+
+```json
+{"ts":"2026-12-01T20:40:06.71Z","run_id":"20261201T204006Z-59cf07","host":"vendor-a","account":"svc_edt",
+ "action":"ROTATE_REVOKE","old_fingerprint":"SHA256:JMqU…","new_fingerprint":"SHA256:5yi+…","result":"ok"}
+```
+
+## Threat model (brief)
+
+| Threat | Mitigation in keyrot |
+|---|---|
+| **Stale keys** (long-lived, possibly copied) | `max_key_age_days` policy, `created=` tag stamped into every generated key's comment, first_seen tracking for legacy keys, `ROTATION_DUE` early warning |
+| **Weak algorithms / sizes** | allowed-types list and `min_rsa_bits`; rotation always produces ed25519 |
+| **Unknown keys** (departed contractor, vendor-side "temporary" access) | every authorized key must be keyrot's current key or documented in `extra_authorized_keys`; otherwise `UNKNOWN_KEY` |
+| **Key reuse across vendors** (one theft = every vendor) | `DUPLICATE_KEY`; rotation generates a distinct key per endpoint |
+| **Host key spoofing / MITM** | strict `known_hosts`, pinned algorithms, fail closed with `HOST_KEY_MISMATCH`, explicit audited acceptance only after out-of-band confirmation |
+| **Botched rotation causing an outage** | overlap period, verify-by-transfer, baseline check, automatic rollback, drills |
+| **Private key exposure** | keys never leave the client; `0600` enforced on load; `lab/.keys/` gitignored; CI fails if key material appears in git history |
+
+### Known limitations
+
+* `authorized_keys` edits are read-modify-write. A vendor editing the file at the same instant could
+  lose an edit (keyrot re-reads and verifies after each write, which detects but doesn't prevent it).
+* Hashed `known_hosts` entries are not parsed for algorithm pinning (lab uses plain entries).
+* Private keys are stored unencrypted on disk (as most unattended SFTP clients do). Production
+  would use an HSM/KMS-backed agent or a secrets manager.
