@@ -24,3 +24,11 @@ coverage.out
 .DS_Store
 .idea/
 .vscode/
+
+# --- Terraform / AWS (Slice 6) ----------------------------------------------
+terraform/**/.terraform/
+terraform/**/*.tfstate
+terraform/**/*.tfstate.*
+terraform/**/build/
+terraform/**/*.tfplan
+inventory.aws.yaml

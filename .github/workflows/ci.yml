@@ -35,6 +35,16 @@ jobs:
       - run: go test -race -coverprofile=coverage.out ./...
       - run: go tool cover -func=coverage.out | tail -1
 
+      - name: Audit Lambda builds for linux/arm64
+        run: GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -tags lambda.norpc -o /dev/null ./cmd/keyrot-lambda
+
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_wrapper: false
+
+      - name: Terraform validate (AWS Transfer Family; no credentials, nothing created)
+        run: make aws-validate
+
   integration:
     name: integration (docker compose lab)
     runs-on: ubuntu-latest

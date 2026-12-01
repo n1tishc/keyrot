@@ -128,7 +128,7 @@ func newHostkeyAcceptCmd(g *globalOpts) *cobra.Command {
 			var offered []string
 			for _, k := range presented {
 				offered = append(offered, k.Type()+" "+ssh.FingerprintSHA256(k))
-				if ssh.FingerprintSHA256(k) == fingerprint {
+				if sameFingerprint(ssh.FingerprintSHA256(k), fingerprint) {
 					match = k
 				}
 			}
@@ -142,6 +142,7 @@ func newHostkeyAcceptCmd(g *globalOpts) *cobra.Command {
 			}
 
 			// Pin ONLY the verified key; other key types the server offers were not confirmed.
+			fingerprint = ssh.FingerprintSHA256(match) // canonical form for the audit log
 			removed, backup, err := sshx.ReplacePinnedHostKeys(inv.KnownHostsPath(), e.Addr(), []ssh.PublicKey{match})
 			if err != nil {
 				return err
@@ -165,6 +166,12 @@ func newHostkeyAcceptCmd(g *globalOpts) *cobra.Command {
 	_ = cmd.MarkFlagRequired("host")
 	_ = cmd.MarkFlagRequired("fingerprint")
 	return cmd
+}
+
+// sameFingerprint compares SHA256 fingerprints, ignoring base64 padding (OpenSSH omits it,
+// some vendor portals and APIs include it).
+func sameFingerprint(a, b string) bool {
+	return strings.TrimRight(a, "=") == strings.TrimRight(b, "=")
 }
 
 func hasType(keys []ssh.PublicKey, t string) bool {

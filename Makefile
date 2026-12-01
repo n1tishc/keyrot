@@ -93,6 +93,49 @@ rotate-vendor-b-hostkey: ## Scenario: vendor-b regenerates its SSH *server* host
 	@echo "vendor-b has NEW host keys. Fingerprints as the vendor would send them out of band:"
 	@docker exec keyrot-vendor-b sh -c 'for f in /config/ssh_host_keys/*.pub; do ssh-keygen -lf $$f; done'
 
+# ---------------------------------------------------------------- AWS Transfer Family (Slice 6)
+# COST WARNING: a Transfer Family server bills hourly while it exists. Always `make aws-down`.
+TF := terraform -chdir=terraform/aws
+
+.PHONY: aws-lambda-build
+aws-lambda-build: ## Build the audit Lambda (linux/arm64) into terraform/aws/build/
+	mkdir -p terraform/aws/build
+	GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -tags lambda.norpc -trimpath -o terraform/aws/build/bootstrap ./cmd/keyrot-lambda
+	cd terraform/aws/build && zip -q -j keyrot-lambda.zip bootstrap
+
+.PHONY: aws-validate
+aws-validate: ## terraform init (no backend) + validate + fmt check - no AWS calls, no cost
+	$(TF) init -backend=false -input=false >/dev/null
+	$(TF) validate
+	$(TF) fmt -check -recursive
+
+.PHONY: aws-plan
+aws-plan: aws-lambda-build ## terraform plan (needs AWS credentials; creates nothing)
+	$(TF) init -input=false >/dev/null
+	$(TF) plan
+
+.PHONY: aws-up
+aws-up: aws-lambda-build ## CREATE the AWS resources (BILLED HOURLY) - asks for confirmation
+	@echo "This creates an AWS Transfer Family server, which is billed per hour until 'make aws-down'."
+	@read -r -p "Type 'yes' to continue: " ans && [ "$$ans" = yes ]
+	$(TF) init -input=false >/dev/null
+	$(TF) apply
+	./terraform/aws/render-inventory.sh > inventory.aws.yaml
+	@echo "Next: make aws-seed-key && make aws-trust, then ./bin/keyrot -i inventory.aws.yaml rotate --host aws-transfer"
+
+.PHONY: aws-seed-key
+aws-seed-key: build ## Generate the first client key for the AWS user and import it (aws CLI)
+	./terraform/aws/seed-key.sh
+
+.PHONY: aws-trust
+aws-trust: build ## Pin the server host key using the fingerprint from the AWS API (trusted channel)
+	./bin/keyrot -i inventory.aws.yaml hostkey accept --host aws-transfer \
+	  --fingerprint "$$($(TF) output -raw host_key_fingerprint)" --ticket terraform-output
+
+.PHONY: aws-down
+aws-down: ## DESTROY all AWS resources (stops the hourly Transfer Family charge)
+	$(TF) destroy
+
 .PHONY: clean
 clean: ## Remove build output
 	rm -rf bin

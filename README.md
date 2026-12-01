@@ -204,6 +204,40 @@ Key age uses the `created=` tag keyrot stamps into every key comment (authorized
 timestamp), falling back to first-seen for legacy keys. Rotation success rate excludes rollback
 drills. Both are computed by a pure, unit-tested `report.Build`.
 
+## AWS Transfer Family backend (optional)
+
+> **Cost warning:** an AWS Transfer Family server is billed **per hour while it exists**, used or
+> not (plus small S3/Lambda/CloudWatch charges). Run **`make aws-down`** as soon as you're done.
+> Everything in this section is validated in CI with `terraform validate`. Nothing is created
+> unless you run `make aws-up`, which asks for confirmation first.
+
+The same rotation state machine runs against a managed SFTP endpoint. Instead of editing
+`authorized_keys`, keyrot stages and revokes keys with the Transfer Family API
+(`ImportSshPublicKey` / `DeleteSshPublicKey`) and verifies over real SFTP with strict host key
+checking. Rollback reconciles the user's key list back to the snapshot.
+
+```bash
+make aws-validate                 # free: terraform validate + fmt check
+make aws-plan                     # needs AWS credentials; creates nothing
+make aws-up                       # BILLED HOURLY: S3 + Transfer server + user + audit Lambda + alarm
+make aws-seed-key                 # first client key, imported via the aws CLI
+make aws-trust                    # pin the host key using the fingerprint from the AWS API
+./bin/keyrot -i inventory.aws.yaml rotate --host aws-transfer
+make aws-down                     # terraform destroy: stops the hourly charge
+```
+
+[`terraform/aws`](terraform/aws) creates:
+- a private, encrypted S3 bucket;
+- a `SERVICE_MANAGED` SFTP server (`TransferSecurityPolicy-2025-03`) with CloudWatch logging;
+- a user whose IAM role is scoped to its own prefix, with confused-deputy conditions.
+
+It also builds the scheduled audit: **EventBridge Scheduler → Lambda (Go, the same `audit`
+policy engine) → CloudWatch metric `keyrot/KeysDueForRotation` → alarm when > 0 → SNS**. A run that
+publishes no data also alarms, because the audit not running is itself a problem.
+
+SSH keys are deliberately *not* Terraform resources. keyrot owns them, and a later `terraform apply`
+would otherwise resurrect revoked keys.
+
 ## The lab
 
 | Endpoint | Address          | Seeded client key | Deliberate problem                            |
@@ -246,8 +280,8 @@ drills. Both are computed by a pure, unit-tested `report.Build`.
 * **Verify by transfer, not by login.** A key "works" when it can round-trip a file with a matching
   SHA-256, and a revoked key "is revoked" only when the server *rejects* it at authentication.
 * **Rotation logic behind interfaces** (`Server`, `Prober`, `ClientKeys`), so every failure/rollback
-  path is unit tested with fakes, and the same state machine can drive other backends (e.g. AWS
-  Transfer Family's `ImportSshPublicKey` / `DeleteSshPublicKey`).
+  path is unit tested with fakes. The same state machine drives both backends: `authorized_keys`
+  over SFTP, and AWS Transfer Family's `ImportSshPublicKey` / `DeleteSshPublicKey`.
 * **The tool earns trust from evidence it can show.** Zero downtime is asserted by a transfer loop
   in CI (0 failures), rollback by a drill against a real server, and the RCA by captured `ssh -vvv`
   and sshd logs.
@@ -262,4 +296,4 @@ drills. Both are computed by a pure, unit-tested `report.Build`.
 - [x] Slice 3 – batch rotation, Ansible, failure handling + RCA
 - [x] Slice 4 – host key change detection
 - [x] Slice 5 – KPI report
-- [ ] Slice 6 – AWS Transfer Family (optional)
+- [x] Slice 6 – AWS Transfer Family backend + scheduled audit Lambda (written and validated in CI; not applied)

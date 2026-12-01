@@ -165,6 +165,9 @@ type SSHProber struct {
 	Dial DialFunc
 	// PayloadBytes is the size of the verification transfer (default 64 KiB).
 	PayloadBytes int
+	// RejectWithin keeps retrying ExpectRejected for this long, for backends where revocation
+	// propagates asynchronously (e.g. AWS Transfer Family). Zero = single attempt.
+	RejectWithin time.Duration
 }
 
 // VerifyTransfer connects with signer and round-trips a file.
@@ -193,6 +196,21 @@ func (p SSHProber) VerifyAuth(ctx context.Context, signer ssh.Signer) error {
 // ExpectRejected succeeds only when the server rejects signer at authentication. Any other
 // failure (timeout, host key) is inconclusive and therefore an error.
 func (p SSHProber) ExpectRejected(ctx context.Context, signer ssh.Signer) error {
+	deadline := time.Now().Add(p.RejectWithin)
+	for {
+		err := p.expectRejectedOnce(ctx, signer)
+		if err == nil || time.Now().After(deadline) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(2 * time.Second):
+		}
+	}
+}
+
+func (p SSHProber) expectRejectedOnce(ctx context.Context, signer ssh.Signer) error {
 	c, err := p.Dial(ctx, signer)
 	if err == nil {
 		_ = c.Close()

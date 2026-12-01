@@ -40,6 +40,12 @@ type Endpoint struct {
 	Vendor  string `yaml:"vendor"`
 	Contact string `yaml:"contact"`
 
+	// Backend selects where this endpoint's authorized keys live:
+	//   "authorized_keys" (default) - ~/.ssh/authorized_keys edited over SFTP
+	//   "aws-transfer"              - AWS Transfer Family service-managed user (see AWSTransfer)
+	Backend     string       `yaml:"backend"`
+	AWSTransfer *AWSTransfer `yaml:"aws_transfer"`
+
 	// RotationWindow restricts when keyrot may rotate this endpoint (empty = any time).
 	RotationWindow Window `yaml:"rotation_window"`
 
@@ -48,6 +54,23 @@ type Endpoint struct {
 	// key for this endpoint is reported as UNKNOWN_KEY.
 	ExtraAuthorizedKeys []ExtraKey `yaml:"extra_authorized_keys"`
 }
+
+// Backend names.
+const (
+	BackendAuthorizedKeys = "authorized_keys"
+	BackendAWSTransfer    = "aws-transfer"
+)
+
+// AWSTransfer locates a Transfer Family user. The SFTP host/port/account fields of the endpoint
+// still describe how to connect for verification (host = server endpoint, port 22,
+// account = Transfer user name).
+type AWSTransfer struct {
+	Region   string `yaml:"region"`
+	ServerID string `yaml:"server_id"`
+}
+
+// IsAWSTransfer reports whether the endpoint uses the Transfer Family backend.
+func (e Endpoint) IsAWSTransfer() bool { return e.Backend == BackendAWSTransfer }
 
 // ExtraKey documents an approved, non-managed key on an endpoint.
 type ExtraKey struct {
@@ -136,6 +159,9 @@ func (inv *Inventory) applyDefaults() {
 		if inv.Endpoints[i].Port == 0 {
 			inv.Endpoints[i].Port = 22
 		}
+		if inv.Endpoints[i].Backend == "" {
+			inv.Endpoints[i].Backend = BackendAuthorizedKeys
+		}
 	}
 }
 
@@ -164,6 +190,15 @@ func (inv *Inventory) validate() error {
 		}
 		if e.Port < 1 || e.Port > 65535 {
 			errs = append(errs, fmt.Errorf("%s: port %d out of range", where, e.Port))
+		}
+		switch e.Backend {
+		case BackendAuthorizedKeys:
+		case BackendAWSTransfer:
+			if e.AWSTransfer == nil || e.AWSTransfer.Region == "" || e.AWSTransfer.ServerID == "" {
+				errs = append(errs, fmt.Errorf("%s: backend aws-transfer needs aws_transfer.region and aws_transfer.server_id", where))
+			}
+		default:
+			errs = append(errs, fmt.Errorf("%s: unknown backend %q", where, e.Backend))
 		}
 		if err := e.RotationWindow.Validate(); err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", where, err))

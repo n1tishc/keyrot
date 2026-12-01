@@ -16,6 +16,7 @@ import (
 	"github.com/spf13/cobra"
 	"golang.org/x/crypto/ssh"
 
+	"github.com/n1tishc/keyrot/internal/awstransfer"
 	"github.com/n1tishc/keyrot/internal/eventlog"
 	"github.com/n1tishc/keyrot/internal/inventory"
 	"github.com/n1tishc/keyrot/internal/rotate"
@@ -182,15 +183,26 @@ func rotateMany(ctx context.Context, g *globalOpts, inv *inventory.Inventory, en
 func runRotation(ctx context.Context, g *globalOpts, inv *inventory.Inventory, e inventory.Endpoint,
 	lg *eventlog.Logger, o *rotateOpts, runID string, progress io.Writer) rotate.Result {
 	dial := func(ctx context.Context, s ssh.Signer) (*sshx.Client, error) { return g.dialWith(ctx, inv, e, s) }
+	backups := filepath.Join(inv.StateDir(), "backups")
 	r := &rotate.Rotator{
 		Cfg: rotate.Config{Endpoint: e.Name, Account: e.Account, RunID: runID, DryRun: o.dryRun, Grace: o.grace,
 			FailAt: rotate.Step(o.failAt)},
-		OpenServer: rotate.OpenAuthorizedKeysServer(dial, e.Name, runID,
-			filepath.Join(inv.StateDir(), "backups")),
-		Prober:   rotate.SSHProber{Dial: dial},
-		Keys:     rotate.FileKeys{KeysDir: inv.KeysDir(), Endpoint: e.Name},
-		Log:      lg,
-		Progress: progress,
+		OpenServer: rotate.OpenAuthorizedKeysServer(dial, e.Name, runID, backups),
+		Prober:     rotate.SSHProber{Dial: dial},
+		Keys:       rotate.FileKeys{KeysDir: inv.KeysDir(), Endpoint: e.Name},
+		Log:        lg,
+		Progress:   progress,
+	}
+	if e.IsAWSTransfer() {
+		// Same state machine; keys are staged/revoked through the Transfer Family API, and the
+		// SFTP verification still goes through the server endpoint with strict host key checks.
+		api, err := awstransfer.NewAPI(ctx, e.AWSTransfer.Region)
+		if err != nil {
+			return rotate.Result{Endpoint: e.Name, Account: e.Account, RunID: runID, Status: rotate.StatusFailed,
+				FailedStep: rotate.StepPreflight, Error: err.Error(), Steps: []rotate.StepRecord{}}
+		}
+		r.OpenServer = awstransfer.Open(api, e.AWSTransfer.ServerID, e.Account, e.Name, runID, backups)
+		r.Prober = rotate.SSHProber{Dial: dial, RejectWithin: 30 * time.Second}
 	}
 	return r.Run(ctx)
 }

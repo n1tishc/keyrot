@@ -152,6 +152,22 @@ mid-rotation):
  "action":"ROTATE_REVOKE","old_fingerprint":"SHA256:JMqU…","new_fingerprint":"SHA256:5yi+…","result":"ok"}
 ```
 
+## Backends
+
+| | `authorized_keys` (lab vendors) | `aws-transfer` (AWS Transfer Family) |
+|---|---|---|
+| Key store | `~/.ssh/authorized_keys` on the server | service-managed user's key list (API) |
+| Control channel | SFTP session opened with the **old** key, held open | IAM credentials (independent of the SSH key) |
+| STAGE / REVOKE | atomic file rewrite (temp + `posix-rename`) | `ImportSshPublicKey` / `DeleteSshPublicKey` |
+| Snapshot / Restore | file bytes + mode; restore byte-for-byte | key list; restore = reconcile (import missing, delete extra) |
+| Preflight | StrictModes permission check + baseline transfer | API access to the user + baseline transfer |
+| VERIFY_* | SFTP round trip, strict `known_hosts` | same; "old key rejected" retried for up to 30 s (revocation is eventually consistent) |
+| Host key trust | collected out of band via `docker exec` | `host_key_fingerprint` from the AWS API → `keyrot hostkey accept` |
+
+The scheduled AWS audit (EventBridge Scheduler → Lambda → CloudWatch → alarm) reuses
+`internal/audit` unchanged. The Lambda feeds it Transfer Family keys, with age taken from the `created=`
+tag, else `DateImported`.
+
 ## Threat model (brief)
 
 | Threat | Mitigation in keyrot |
@@ -171,3 +187,20 @@ mid-rotation):
 * Hashed `known_hosts` entries are not parsed for algorithm pinning (lab uses plain entries).
 * Private keys are stored unencrypted on disk (as most unattended SFTP clients do). Production
   would use an HSM/KMS-backed agent or a secrets manager.
+
+## Context: SFTP vs FTPS vs AS2 vs Connect:Direct
+
+keyrot manages SFTP because that's where SSH keys live, but EDT platforms usually speak all four.
+
+| | SFTP | FTPS | AS2 | Connect:Direct |
+|---|---|---|---|---|
+| What it is | file-transfer subsystem of **SSH** (not FTP) | classic **FTP over TLS** | EDI messaging over **HTTP(S)** (RFC 4130) | IBM Sterling's proprietary point-to-point transfer (ex-NDM) |
+| Port / connections | 22, one connection | 21 (explicit `AUTH TLS`) or 990 (implicit) + a separate data channel, so firewalls need passive port ranges | 80/443, one HTTP POST per message | 1364 by default |
+| Authenticates client with | **SSH keys** (or password) | password and/or X.509 client cert | X.509 certs (S/MIME sign + encrypt) | node/user credentials; Secure+ adds TLS certs |
+| Credential to rotate | client key pair, trusted via `authorized_keys` / vendor portal | TLS certificates (expiry-driven) | signing/encryption certs, exchanged with each partner | Secure+ certs / node keys |
+| Stands out for | simple, firewall-friendly, ubiquitous | legacy FTP compatibility | **signed receipts (MDNs)** give non-repudiation; standard in retail/supply-chain EDI | checkpoint/restart, mainframe and banking batch |
+| Server identity | SSH host key (`known_hosts`) | server TLS certificate (CA chain) | partner certificate | partner node config / certificate |
+
+The lifecycle problems keyrot solves (inventory, expiry/age policy, overlap-then-revoke rotation,
+verification by real transfer) carry over directly to certificate-based protocols. There the
+"overlap" is a partner trusting both the old and new certificate during a cutover window.

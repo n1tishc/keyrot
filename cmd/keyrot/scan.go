@@ -13,6 +13,7 @@ import (
 	"github.com/spf13/cobra"
 	"golang.org/x/crypto/ssh"
 
+	"github.com/n1tishc/keyrot/internal/awstransfer"
 	"github.com/n1tishc/keyrot/internal/inventory"
 	"github.com/n1tishc/keyrot/internal/sshx"
 )
@@ -158,6 +159,10 @@ func scanEndpoint(ctx context.Context, g *globalOpts, inv *inventory.Inventory, 
 	}
 	res.ClientKeyFP = ssh.FingerprintSHA256(signer.PublicKey())
 
+	if e.IsAWSTransfer() {
+		return scanTransferFamily(ctx, e, res)
+	}
+
 	client, err := g.dialWith(ctx, inv, e, signer)
 	if err != nil {
 		return fail(err)
@@ -186,6 +191,28 @@ func scanEndpoint(ctx context.Context, g *globalOpts, inv *inventory.Inventory, 
 				res.Modes = append(res.Modes, scannedMode{Path: p, Mode: uint32(st.Mode().Perm())})
 			}
 		}
+	}
+	return res
+}
+
+// scanTransferFamily lists a Transfer Family user's keys through the API (there is no
+// authorized_keys file to read).
+func scanTransferFamily(ctx context.Context, e inventory.Endpoint, res scanResult) scanResult {
+	api, err := awstransfer.NewAPI(ctx, e.AWSTransfer.Region)
+	if err == nil {
+		var keys []awstransfer.Key
+		keys, err = awstransfer.ListKeys(ctx, api, e.AWSTransfer.ServerID, e.Account)
+		for i, k := range keys {
+			sk := scannedKey{Line: i + 1, Fingerprint: k.Fingerprint, Type: k.Type, Bits: k.Bits, Comment: k.Comment}
+			if k.Pub == nil {
+				sk.ParseError = "unparseable key body " + k.ID
+			}
+			sk.InUse = k.Pub != nil && k.Fingerprint == res.ClientKeyFP
+			res.Keys = append(res.Keys, sk)
+		}
+	}
+	if err != nil {
+		res.Error, res.ErrorKind = err.Error(), sshx.ErrorKind(err)
 	}
 	return res
 }

@@ -52,6 +52,8 @@ func TestParseRejectsBadInventories(t *testing.T) {
 		"duplicate name": "endpoints:\n  - {name: a, host: h, account: u}\n  - {name: a, host: h2, account: u}\n",
 		"bad port":       "endpoints:\n  - {name: a, host: h, account: u, port: 70000}\n",
 		"unknown field":  "endpoints:\n  - {name: a, host: h, account: u, prot: 22}\n",
+		"bad backend":    "endpoints:\n  - {name: a, host: h, account: u, backend: ftp}\n",
+		"aws no server":  "endpoints:\n  - {name: a, host: h, account: u, backend: aws-transfer, aws_transfer: {region: us-east-1}}\n",
 	}
 	for name, y := range cases {
 		t.Run(name, func(t *testing.T) {
