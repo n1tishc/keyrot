@@ -2,12 +2,15 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/spf13/cobra"
 	"golang.org/x/crypto/ssh"
 
+	"github.com/n1tishc/keyrot/internal/eventlog"
 	"github.com/n1tishc/keyrot/internal/inventory"
 	"github.com/n1tishc/keyrot/internal/sshx"
 )
@@ -34,7 +37,7 @@ Host keys are always verified against known_hosts; keyrot fails closed on any mi
 	root.PersistentFlags().BoolVar(&g.insecureLab, "insecure-lab", false,
 		"DANGEROUS: skip server host key verification (lab debugging only)")
 
-	root.AddCommand(newScanCmd(g), newAuditCmd(g), newRotateCmd(g), newTransferCmd(g))
+	root.AddCommand(newScanCmd(g), newAuditCmd(g), newRotateCmd(g), newTransferCmd(g), newHostkeyCmd(g))
 	return root
 }
 
@@ -46,11 +49,36 @@ func (g *globalOpts) dialWith(ctx context.Context, inv *inventory.Inventory, e i
 	if g.insecureLab {
 		fmt.Fprintln(os.Stderr, "WARNING: --insecure-lab: server host key NOT verified for", e.Name)
 	}
-	return sshx.Dial(ctx, sshx.DialConfig{
+	c, err := sshx.Dial(ctx, sshx.DialConfig{
 		Addr:                  e.Addr(),
 		User:                  e.Account,
 		Signer:                signer,
 		KnownHosts:            inv.KnownHostsPath(),
 		InsecureIgnoreHostKey: g.insecureLab,
+	})
+	var hk *sshx.HostKeyError
+	if errors.As(err, &hk) {
+		logHostKeyEvent(inv, e, hk)
+	}
+	return c, err
+}
+
+// logHostKeyEvent records a host key verification failure. These are security events: a
+// mismatch is either an unannounced vendor change or an interception attempt.
+func logHostKeyEvent(inv *inventory.Inventory, e inventory.Endpoint, hk *sshx.HostKeyError) {
+	lg, err := openEventLog(inv)
+	if err != nil {
+		return
+	}
+	defer lg.Close()
+	_ = lg.Log(eventlog.Event{
+		Host: e.Name, Account: e.Account, Action: string(hk.Kind), Result: eventlog.ResultFailed,
+		ErrorKind: string(hk.Kind), Error: hk.Error(),
+		Details: map[string]string{
+			"presented_fingerprint": hk.Presented,
+			"presented_type":        hk.PresentedTy,
+			"pinned_fingerprints":   strings.Join(hk.Expected, ","),
+			"addr":                  hk.Addr,
+		},
 	})
 }

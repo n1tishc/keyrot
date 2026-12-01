@@ -75,6 +75,15 @@ break-vendor-c: ## Fault injection: chmod 777 vendor-c's ~/.ssh so sshd StrictMo
 fix-vendor-c: ## Undo break-vendor-c (chmod 700 ~/.ssh)
 	docker exec -u svc_edt keyrot-vendor-c chmod 700 /config/.ssh
 
+.PHONY: rotate-vendor-b-hostkey
+rotate-vendor-b-hostkey: ## Scenario: vendor-b regenerates its SSH *server* host keys, then restarts sshd
+	docker exec keyrot-vendor-b sh -c 'cd /config/ssh_host_keys && for t in rsa ecdsa ed25519; do \
+	  echo y | ssh-keygen -q -N "" -t $$t -f ssh_host_$${t}_key >/dev/null; done && chown svc_edt *'
+	docker restart keyrot-vendor-b >/dev/null
+	@until [ "$$(docker inspect -f '{{.State.Health.Status}}' keyrot-vendor-b)" = healthy ]; do sleep 1; done
+	@echo "vendor-b has NEW host keys. Fingerprints as the vendor would send them out of band:"
+	@docker exec keyrot-vendor-b sh -c 'for f in /config/ssh_host_keys/*.pub; do ssh-keygen -lf $$f; done'
+
 .PHONY: clean
 clean: ## Remove build output
 	rm -rf bin

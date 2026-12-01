@@ -6,6 +6,7 @@ authenticate to external vendor SFTP endpoints, and for diagnosing what goes wro
 - [Standard rotation procedure](#standard-rotation-procedure)
 - [Vendor coordination checklist](#vendor-coordination-checklist)
 - [Troubleshooting](#troubleshooting)
+- [Vendor announces host key change](#vendor-announces-host-key-change)
 - [RCA: vendor-c authentication failure (StrictModes)](#rca-vendor-c-auth-failure)
 
 ---
@@ -131,8 +132,58 @@ ssh -vvv -i lab/.keys/vendor-c.current -o IdentitiesOnly=yes -p 2223 \
 
 ### Host key mismatch (`HOST_KEY_MISMATCH`)
 **Never "just accept" it.** keyrot fails closed and sends no credentials. Either the vendor rotated
-their host key (planned), or something is intercepting the connection. See *Vendor announces host
-key change* (Slice 4).
+their host key (planned), or something is intercepting the connection. Follow
+[Vendor announces host key change](#vendor-announces-host-key-change), and treat an *unannounced*
+change as a security incident until the vendor confirms it.
+
+---
+
+## Vendor announces host key change
+
+A vendor's **host key** is what proves we're talking to the vendor. If it changes and we accept the new
+one blindly, anyone who can intercept our traffic (DNS hijack, compromised network path, rogue
+proxy) receives our files and can relay our authentication. So host key changes are accepted only
+after the new fingerprint is confirmed **out of band**.
+
+**Planned change (vendor notifies us first):**
+
+1. Get the new fingerprint(s) from the vendor through a channel the attacker can't control: their
+   portal, a signed email, or a phone call to a known number. Record the change ticket.
+2. Tell the transfer schedulers which endpoint is affected. Jobs **will fail closed** from the moment the
+   vendor switches until step 4. This is intended.
+3. After the vendor's switch, look at what the server presents (this trusts nothing):
+   ```
+   $ keyrot hostkey show --host vendor-b
+   SOURCE       TYPE                 FINGERPRINT                                         STATUS
+   server       ssh-ed25519          SHA256:GVw80EFt7xMhhQsN1Gb/L71nFOoqnee4Pz9xLAKsMk8  CHANGED (pin differs)
+   server       ecdsa-sha2-nistp256  SHA256:s5ksY+YSB+mQxAEsGE7k6hIKfo4TeNEV3KTQhm6Wo4M  CHANGED (pin differs)
+   known_hosts  ssh-ed25519          SHA256:9yQNIGn3qfC83EU93Ilw9P4tlewIO4GgPJ7BcemrWd8  NOT presented by server
+   …
+   Host key changed. Do NOT accept until Borealis Bank confirms the new fingerprint out of band.
+   ```
+4. **Compare character by character** with what the vendor sent. If it matches:
+   ```
+   $ keyrot hostkey accept --host vendor-b --fingerprint SHA256:GVw80EFt7xMhhQsN1Gb/L71nFOoqnee4Pz9xLAKsMk8 --ticket CHG-1042
+   Pinned ssh-ed25519 SHA256:GVw80EFt… for vendor-b (localhost:2222)
+     replaced 3 previous pin(s); backup: lab/.keys/known_hosts.bak-20261201T205410Z
+     audit: HOST_KEY_ACCEPTED by nitishc ticket CHG-1042
+   ```
+   `accept` re-fetches the keys and refuses unless the server *currently presents* exactly that
+   fingerprint (`HOST_KEY_ACCEPT_REFUSED` is logged otherwise). It pins **only** the confirmed key type.
+   The other types the server offers were not confirmed, so they are not trusted.
+5. `keyrot scan --host vendor-b`, then watch the next scheduled transfer succeed.
+
+**Unplanned change (`HOST_KEY_MISMATCH` with no notice):**
+
+1. Do not accept. The endpoint stays failed closed (that's the point).
+2. Check the audit log `HOST_KEY_MISMATCH` events: since when, which fingerprint presented, from
+   which address. Check whether other vendors show it at the same time (pointing to *our* network path).
+3. Contact the vendor through the inventory contact. Ask if they rebuilt or migrated the server.
+4. Only on their confirmation, follow steps 3-5 above. If they did **not** change it, escalate to
+   security as a suspected interception. Keep the evidence (`hostkey show` output, audit log, `ssh -vvv`).
+
+**Lab exercise:** `make rotate-vendor-b-hostkey` regenerates vendor-b's host keys and prints the new
+fingerprints "as the vendor would send them".
 
 ---
 

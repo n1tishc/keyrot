@@ -282,3 +282,45 @@ func TestBatchRotationIsolatesFailures(t *testing.T) {
 		t.Fatalf("statuses = %v", got)
 	}
 }
+
+// A vendor host key change must fail closed, and only an explicit, matching acceptance restores trust.
+func TestHostKeyChangeFailsClosed(t *testing.T) {
+	resetLab(t)
+	t.Cleanup(func() { resetLab(t) })
+	cmd := exec.Command("make", "rotate-vendor-b-hostkey")
+	cmd.Dir = repoRoot
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("rotate host key: %v\n%s", err, out)
+	}
+
+	if r := keyrot(t, "scan", "--host", "vendor-b", "--json"); r.code != 1 || !strings.Contains(r.stdout, `"error_kind": "HOST_KEY_MISMATCH"`) {
+		t.Fatalf("scan should fail closed with HOST_KEY_MISMATCH (exit %d):\n%s", r.code, r.stdout)
+	}
+	if r := keyrot(t, "rotate", "--host", "vendor-b", "--force", "--json"); r.code != 1 || !strings.Contains(r.stdout, `"error_kind": "HOST_KEY_MISMATCH"`) {
+		t.Fatalf("rotate should refuse with HOST_KEY_MISMATCH (exit %d):\n%s", r.code, r.stdout)
+	}
+
+	// Out-of-band fingerprint (what the vendor would send).
+	out, err := exec.Command("docker", "exec", "keyrot-vendor-b", "ssh-keygen", "-lf", "/config/ssh_host_keys/ssh_host_ed25519_key.pub").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fp := strings.Fields(string(out))[1]
+
+	if r := keyrot(t, "hostkey", "accept", "--host", "vendor-b", "--fingerprint", "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"); r.code == 0 {
+		t.Fatal("accepting a fingerprint the server does not present must fail")
+	}
+	if r := keyrot(t, "hostkey", "accept", "--host", "vendor-b", "--fingerprint", fp, "--ticket", "CHG-TEST"); r.code != 0 {
+		t.Fatalf("accept: %s%s", r.stdout, r.stderr)
+	}
+	if r := keyrot(t, "scan", "--host", "vendor-b"); r.code != 0 || !strings.Contains(r.stdout, fp) {
+		t.Fatalf("scan after accept: exit %d\n%s", r.code, r.stdout)
+	}
+	inv := loadInv(t)
+	data, _ := os.ReadFile(filepath.Join(inv.StateDir(), "audit.log.jsonl"))
+	for _, a := range []string{"HOST_KEY_MISMATCH", "HOST_KEY_ACCEPT_REFUSED", "HOST_KEY_ACCEPTED"} {
+		if !bytes.Contains(data, []byte(`"action":"`+a+`"`)) {
+			t.Errorf("no %s event in audit log", a)
+		}
+	}
+}

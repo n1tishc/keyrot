@@ -128,6 +128,20 @@ make ansible-rotate
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the state machine, why the overlap period makes
 this zero-downtime, and how rollback can still reach the server after the old key is revoked.
 
+## Host key change detection
+
+```bash
+make rotate-vendor-b-hostkey          # vendor-b rebuilds its server: new host keys
+./bin/keyrot scan --host vendor-b     # → HOST_KEY_MISMATCH … possible MITM … (refusing to connect)
+./bin/keyrot hostkey show --host vendor-b
+./bin/keyrot hostkey accept --host vendor-b --fingerprint SHA256:<confirmed with vendor> --ticket CHG-1042
+```
+
+keyrot fails closed on any mismatch and logs a `HOST_KEY_MISMATCH` security event. `hostkey accept`
+only pins a fingerprint the server is *currently presenting* and that the operator typed in from an
+out-of-band source. It is audited with operator and ticket. See the
+[runbook](docs/RUNBOOK.md#vendor-announces-host-key-change).
+
 ## The lab
 
 | Endpoint | Address          | Seeded client key | Deliberate problem                            |
@@ -154,6 +168,7 @@ this zero-downtime, and how rollback can still reach the server after the old ke
 | `make rotate-all`   | `keyrot rotate --all --concurrency 2`                                |
 | `make ansible-check` / `ansible-rotate` | Ansible rotation (dry run / real)                |
 | `make break-vendor-c` / `fix-vendor-c` | inject / repair the StrictModes fault on vendor-c  |
+| `make rotate-vendor-b-hostkey` | vendor-b regenerates its server host keys                  |
 
 ## Design decisions
 
@@ -178,6 +193,6 @@ this zero-downtime, and how rollback can still reach the server after the old ke
 - [x] Slice 1 – inventory + policy audit
 - [x] Slice 2 – zero-downtime rotation with rollback
 - [x] Slice 3 – batch rotation, Ansible, failure handling + RCA
-- [ ] Slice 4 – host key change detection
+- [x] Slice 4 – host key change detection
 - [ ] Slice 5 – KPI report
 - [ ] Slice 6 – AWS Transfer Family (optional)
