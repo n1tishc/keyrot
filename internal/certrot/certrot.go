@@ -1,4 +1,5 @@
-// Package certrot rotates X.509 client certificates (FTPS mutual TLS, AS2 message signing) with
+// Package certrot rotates X.509 client certificates (FTPS mutual TLS; designed to cover AS2
+// signing certificates too, which are not implemented yet) with
 // the same zero-downtime state machine and audit trail as SSH key rotation:
 //
 //	PREFLIGHT       current certificate works (baseline transfer); snapshot the partner's trust list
@@ -11,7 +12,7 @@
 //	VERIFY_REVOKED  OLD certificate must be REJECTED; NEW must still transfer
 //
 // The partner's trust list is reached through a Partner (get/put of an ordered PEM bundle): a
-// vsftpd CA file, an AS2 partnership's primary/fallback certificates, or a vendor's MFT API.
+// vsftpd CA file, a vendor's MFT API, or (planned) an AS2 partnership's primary/fallback certificates.
 // keyrot computes every change itself and verifies it by reading the list back, so a partner
 // adapter only has to store bytes faithfully.
 package certrot

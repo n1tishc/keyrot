@@ -101,7 +101,7 @@ func newTransferCmd(g *globalOpts) *cobra.Command {
 }
 
 // certTransfer is one job attempt against an FTPS/AS2 endpoint: re-read <endpoint>.current,
-// then move a file (FTPS round trip, or a signed AS2 message with a verified MDN).
+// then move a file (FTPS round trip today; a signed AS2 message with a verified MDN once AS2 lands).
 func certTransfer(ctx context.Context, inv *inventory.Inventory, e inventory.Endpoint) (string, error) {
 	cred, err := certStore(inv, e).Current()
 	if err != nil {

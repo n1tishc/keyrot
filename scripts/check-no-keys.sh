@@ -2,9 +2,10 @@
 # scripts/check-no-keys.sh [file] - fail if private key material is in git history (or in [file],
 # for testing this script), or if key files are tracked.
 #
-# A leak is a private-key PEM/OpenSSH header followed by a base64 key body: either on the next
-# line (a key file or pasted key in a diff) or right after an escaped newline on the same line (a
-# key inside a JSON/YAML/Go string). A bare header string with no real body, e.g. a test building
+# A leak is a private-key PEM/OpenSSH header followed by a key body: a base64 line or a legacy
+# encrypted-PEM "Proc-Type: 4,ENCRYPTED" header on the next line (a key file or pasted key in a
+# diff), or base64 right after an escaped newline on the same line (a key inside a JSON/YAML/Go
+# string). A bare header string with no real body, e.g. a test building
 # a deliberately malformed block, is not a key.
 set -euo pipefail
 
@@ -16,7 +17,8 @@ scan() {
     }
     hdr && NR==hdr+1 {
       body=$0; sub(/^[-+ ]/, "", body)
-      if (body ~ /^[A-Za-z0-9+\/=]{40,}$/) { print line; found=1 }
+      # base64 key body, or a legacy encrypted PEM key (RFC 1421 headers come first)
+      if (body ~ /^[A-Za-z0-9+\/=]{40,}$/ || body ~ /^Proc-Type: 4,ENCRYPTED/) { print line; found=1 }
       hdr=0
     }
     END { exit found ? 1 : 0 }

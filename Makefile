@@ -79,6 +79,12 @@ ansible-check: ## Ansible rotation in --check mode (no changes)
 ansible-rotate: ## Rotate every vendor with the Ansible playbook
 	cd ansible && ansible-playbook rotate.yml
 
+.PHONY: ansible-drill
+ansible-drill: build ## Ansible rollback drill on vendor-a (fails after VERIFY_REVOKED, must roll back cleanly)
+	@if (cd ansible && ansible-playbook rotate.yml --limit vendor-a -e drill_fail_at=VERIFY_REVOKED); then \
+	  echo "drill should have failed and rolled back"; exit 1; fi
+	./$(BIN) transfer --host vendor-a
+
 .PHONY: break-vendor-c
 break-vendor-c: ## Fault injection: chmod 777 vendor-c's ~/.ssh so sshd StrictModes rejects all keys
 	docker exec -u svc_edt keyrot-vendor-c chmod 777 /config/.ssh

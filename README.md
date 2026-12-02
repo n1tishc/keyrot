@@ -436,3 +436,6 @@ would otherwise resurrect revoked keys.
 - [x] Slice 7 – FTPS client certificate rotation (mutual TLS), server certificate pinning
 - [x] Slice 8 – AWS Systems Manager backend (run live against a hybrid node, then torn down); rollback keeps the overlap
 - [x] Slice 9 – vendor rotation programme (`keyrot program`); Connect:Direct and mainframe documented in [ARCHITECTURE](docs/ARCHITECTURE.md#connectdirect-and-the-mainframe-documented-not-built)
+- [ ] AS2 signing-certificate rotation: designed (trading partner trusts old + new via OpenAS2's
+      `x509_alias_fallback` during the overlap, verified by a signed MDN) but not built. It needs an
+      OpenAS2 partner image built from source, which hasn't been set up yet.

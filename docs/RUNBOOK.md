@@ -189,9 +189,13 @@ means the certificate passed and the **password** was refused.
 ```bash
 ./lab/vendor-ops.sh vendor-d get | openssl crl2pkcs7 -nocrl -certfile /dev/stdin | openssl pkcs7 -print_certs -noout
 openssl x509 -in lab/.keys/vendor-d.current/cert.pem -noout -subject -dates -ext subjectKeyIdentifier
+# what the server says it trusts (the subjects of its trust list) and any TLS alert it sends us:
 openssl s_client -starttls ftp -connect localhost:2124 -cert lab/.keys/vendor-d.current/cert.pem \
-        -key lab/.keys/vendor-d.current/key.pem </dev/null 2>&1 | grep -E 'Verify|alert|Acceptable'
+        -key lab/.keys/vendor-d.current/key.pem </dev/null 2>&1 \
+  | sed -n -e '/Acceptable client certificate CA names/,/Requested Signature/p' -e '/alert/p'
 ```
+(Tested with OpenSSL 3.5 and 4.1. `Verify return code: 18` in the full `s_client` output is about
+the *server's* self-signed certificate, which keyrot pins, so it's expected.)
 * Our certificate not in their list → the vendor never installed it, or a previous change was
   reverted on their side (`keyrot scan --host vendor-d` shows the list).
 * Expired (`notAfter` in the past): rotate, see `CERT_EXPIRING` in `keyrot audit` to never get here.
@@ -202,7 +206,7 @@ openssl s_client -starttls ftp -connect localhost:2124 -cert lab/.keys/vendor-d.
 ### SSM backend (`backend: ssm`)
 | Symptom | Cause | Fix |
 |---|---|---|
-| `AccessDeniedException … explicit deny in a service control policy` | an AWS Organizations SCP blocks SSM in that region (the lab account only allows `us-east-2`) | use an allowed region; ask the cloud platform team |
+| `AccessDeniedException … explicit deny in a service control policy` | an AWS Organizations SCP blocks SSM in that region (region allow-lists are common) | use an allowed region; ask the cloud platform team |
 | `InvalidInstanceId` | node not registered, offline, or agent stopped | `aws ssm describe-instance-information`; check `PingStatus`; restart `amazon-ssm-agent` |
 | `ssm command Failed (exit 3): no such user` | the account doesn't exist on that node | check `account` in the inventory |
 | `ssm command TimedOut` / `context deadline exceeded` | agent busy or the node lost connectivity to SSM endpoints | check node egress to `ssm.*`, `ssmmessages.*`, `ec2messages.*` |
@@ -468,7 +472,7 @@ A rollback drill (`--drill-fail-at VERIFY_REVOKED`) on `internal-gw` reported **
 transfer job running at the same time failed **14 times over ~2 seconds**. Rollback restored
 `authorized_keys` (removing the new key) *before* repointing clients back to the old key, so for the
 duration of one restore the key every job was using was not authorized. The flaw had always been in
-the rollback ordering for both engines (SSH keys and certificates). It only became visible when the
+the rollback ordering of every rotation path: SSH keys, certificates and the Ansible playbook. It only became visible when the
 control channel got slow: milliseconds over SFTP, seconds through SSM Run Command.
 
 ### Impact
@@ -500,7 +504,8 @@ Rollback now mirrors the forward rotation's overlap. If clients have cut over:
 
 If the bridge itself fails, clients stay on the new key, which the server is known to accept, and
 the rollback is reported as failed for manual action instead of creating an outage. The same fix
-applies to certificate rotation: the partner trust list is bridged as snapshot + new certificate.
+applies to certificate rotation (the partner trust list is bridged as snapshot + new certificate)
+and to the Ansible playbook's `rescue` (re-authorize the old key, repoint, then restore the backup).
 
 After the fix, same drill, same job:
 ```
@@ -515,6 +520,8 @@ transfers: 185 ok, 0 failed
   Both fail against the old code.
 * The SFTP and FTPS rollback drills in the integration suite now run a transfer job throughout and
   require 0 failures.
+* The Ansible playbook gained a drill (`-e drill_fail_at=VERIFY_REVOKED`, `make ansible-drill`,
+  run in CI). Against vendor-a with a job running: 248 transfers ok, 0 failed.
 
 ### Lessons
 * A guarantee ("zero downtime") has to hold for the *recovery* path too, and tests must exercise

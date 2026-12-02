@@ -178,9 +178,10 @@ mid-rotation):
 The `ssm` backend is for SFTP servers we run ourselves (gateways, on-prem MFT nodes, EC2), not
 for vendors. It works for EC2 and for **hybrid** nodes (`mi-…`) registered with an activation.
 Least privilege for the operator is `ssm:SendCommand` on the `AWS-RunShellScript` document and on
-managed nodes tagged `Project=keyrot`, plus `ssm:GetCommandInvocation`. The activation's tags
-propagate to the node, which is what makes the tag condition work (`terraform/ssm`,
-`operator_policy_json` output).
+managed nodes tagged `Project=keyrot`, plus `ssm:GetCommandInvocation` (`terraform/ssm`,
+`operator_policy_json` output). The activation's tags propagate to the node, which is what makes
+the tag condition work. That propagation was verified live, but the live test itself ran with
+administrator credentials, so the policy as a whole has not been exercised yet.
 
 The scheduled AWS audit (EventBridge Scheduler → Lambda → CloudWatch → alarm) reuses
 `internal/audit` unchanged. The Lambda feeds it Transfer Family keys, with age taken from the `created=`
@@ -202,7 +203,7 @@ differences, each handled explicitly:
 
 The state machine (`internal/certrot`) uses the same steps, result type and audit events as SSH
 rotation, so `rotate --all`, the summary table, the report and the runbook cover both. The
-trust-list order is meaningful for some partners (AS2 uses the first certificate as primary and
+trust-list order is meaningful for some partners (the planned AS2 support maps the first certificate to the primary alias and
 the next as fallback), so STAGE appends the new certificate and REVOKE moves it to the front.
 
 ```mermaid

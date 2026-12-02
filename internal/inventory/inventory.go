@@ -39,6 +39,7 @@ type Endpoint struct {
 	//   "sftp" (default) - SSH client key in the vendor's authorized keys
 	//   "ftps"           - X.509 client certificate (mutual TLS) in the vendor's trust list
 	//   "as2"            - X.509 signing certificate in the trading partner's partnership
+	//                      (reserved: designed, not implemented yet - see the README roadmap)
 	Protocol string `yaml:"protocol"`
 	Host     string `yaml:"host"`
 	Port     int    `yaml:"port"`

@@ -68,6 +68,7 @@ jobs:
           make lab-bootstrap
           make ansible-check
           make ansible-rotate
+          make ansible-drill
           ./bin/keyrot scan --all
 
       - name: End-to-end demo (scan, audit, rotate-all, report)

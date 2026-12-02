@@ -8,7 +8,8 @@
 # round trip -> cutover -> grace -> revoke -> verify old key rejected. A failure on one vendor runs
 # that vendor's `rescue` (rollback) and does not affect the others.
 #
-# Not implemented here (CLI only): rotation windows, baseline transfer check, rollback drills.
+# Not implemented here (CLI only): rotation windows, baseline transfer check.
+# Rollback drill: ansible-playbook rotate.yml --limit vendor-a -e drill_fail_at=VERIFY_REVOKED
 - name: Rotate SFTP client keys
   hosts: vendors
   gather_facts: true
@@ -179,19 +180,28 @@
           changed_when: false
           when: not ansible_check_mode
 
+        - name: DRILL - inject a failure after VERIFY_REVOKED (-e drill_fail_at=VERIFY_REVOKED)
+          ansible.builtin.fail:
+            msg: "injected failure (rollback drill) after VERIFY_REVOKED completed"
+          when: (drill_fail_at | default('')) == 'VERIFY_REVOKED'
+
         - name: Record success
           ansible.builtin.set_fact:
             rotation_result: ok
 
       rescue:
         # ---------------------------------------------------------------- rollback
-        - name: ROLLBACK - restore authorized_keys from the backup
-          ansible.builtin.copy:
-            src: "{{ remote_backup }}"
-            dest: "{{ remote_ak }}"
-            remote_src: true
-            mode: "0600"
-          when: backup_done | default(false)
+        # If jobs already cut over to the new key, bridge first: re-authorize the old key next to
+        # the new one, move the pointer back, and only then restore the exact backup. Restoring
+        # first would reject every job still using the new key until the repoint (see the RCA
+        # "rollback opened an authentication gap" in docs/RUNBOOK.md).
+        - name: ROLLBACK - bridge, re-authorize the old key alongside the new one
+          ansible.posix.authorized_key:
+            user: "{{ ansible_user }}"
+            key: "{{ old_pub }}"
+            state: present
+            manage_dir: false
+          when: cutover is defined and cutover is changed
 
         - name: ROLLBACK - repoint the client at the old key
           ansible.builtin.file:
@@ -201,6 +211,14 @@
             force: true
           delegate_to: localhost
           when: cutover is defined and cutover is changed
+
+        - name: ROLLBACK - restore authorized_keys from the backup
+          ansible.builtin.copy:
+            src: "{{ remote_backup }}"
+            dest: "{{ remote_ak }}"
+            remote_src: true
+            mode: "0600"
+          when: backup_done | default(false)
 
         - name: ROLLBACK - discard the new key
           ansible.builtin.file:
