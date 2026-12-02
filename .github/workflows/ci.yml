@@ -22,14 +22,7 @@ jobs:
           go-version-file: go.mod
 
       - name: No private key material in git history
-        run: |
-          set -euo pipefail
-          if git log --all -p | grep -E -- '-----BEGIN ([A-Z]+ )?PRIVATE KEY-----'; then
-            echo "::error::private key material found in git history"; exit 1
-          fi
-          if git ls-files | grep -E '(^|/)lab/\.keys/|\.pem$|(^|/)id_(rsa|ed25519|ecdsa)'; then
-            echo "::error::key files are tracked by git"; exit 1
-          fi
+        run: ./scripts/check-no-keys.sh
 
       - run: make lint
       - run: go test -race -coverprofile=coverage.out ./...

@@ -24,6 +24,10 @@ test: ## Run unit tests
 test-integration: build ## Run integration tests against the running lab (make lab-up first)
 	go test -tags integration -count=1 -v ./test/...
 
+.PHONY: check-keys
+check-keys: ## Fail if private key material is in git history or key files are tracked
+	./scripts/check-no-keys.sh
+
 .PHONY: lint
 lint: ## go vet + gofmt check
 	go vet ./...

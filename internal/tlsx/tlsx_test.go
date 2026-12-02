@@ -1,6 +1,7 @@
 package tlsx
 
 import (
+	"encoding/pem"
 	"errors"
 	"os"
 	"path/filepath"
@@ -45,7 +46,9 @@ func TestCredRoundTripAndKeyPermissions(t *testing.T) {
 
 func TestParseBundleKeepsBadEntries(t *testing.T) {
 	a, _, _ := NewSelfSigned("a", "x", time.Now(), time.Hour)
-	data := append(CertPEM(a), []byte("-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n")...)
+	// A malformed non-certificate block (built at runtime so it never looks like a key in git).
+	notCert := pem.EncodeToMemory(&pem.Block{Type: "EC PARAMETERS", Bytes: []byte{1, 2, 3}})
+	data := append(CertPEM(a), notCert...)
 	entries := ParseBundle(data)
 	if len(entries) != 2 || entries[0].Cert == nil || entries[1].ParseErr == nil {
 		t.Fatalf("got %+v", entries)
