@@ -38,6 +38,9 @@ jobs:
       - name: Terraform validate (AWS Transfer Family; no credentials, nothing created)
         run: make aws-validate
 
+      - name: Terraform validate (SSM hybrid activation; no credentials, nothing created)
+        run: make ssm-validate
+
   integration:
     name: integration (docker compose lab)
     runs-on: ubuntu-latest

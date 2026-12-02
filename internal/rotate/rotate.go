@@ -13,7 +13,9 @@
 //
 // Any failure from STAGE onwards triggers ROLLBACK: restore the authorized_keys snapshot (through
 // the control session, which stays authenticated even after its key is revoked), repoint the
-// client at the old key, discard the new key, and prove the old key transfers again.
+// client at the old key, discard the new key, and prove the old key transfers again. If clients
+// had already cut over, rollback keeps an overlap of its own: old key re-authorized alongside the
+// new one, clients moved back, and only then the exact snapshot.
 package rotate
 
 import (
@@ -369,19 +371,38 @@ func (r *Rotator) rollback(ctx context.Context, st *state, res *Result, step fun
 	err := step(StepRollback, func() (string, error) {
 		var errs []error
 		var done []string
-		if st.staged {
-			if err := r.restoreServer(rctx, st); err != nil {
-				errs = append(errs, fmt.Errorf("restore authorized_keys: %w (manual restore from %s)", err, st.snap.BackupRef))
+		// Clients already use the NEW key: removing it first (exact snapshot) and repointing second
+		// would fail every job that connects in between - for seconds, with a slow control channel
+		// such as SSM. So bridge: snapshot + new key, move clients back, then the exact snapshot.
+		bridged := false
+		if st.staged && st.cutover && st.newSigner != nil {
+			bridge := Snapshot{Content: sshx.AppendKey(st.snap.Content, st.newSigner.PublicKey(), "keyrot rollback bridge"), Mode: st.snap.Mode}
+			if err := r.restoreServer(rctx, st, bridge); err != nil {
+				errs = append(errs, fmt.Errorf("re-authorize old key for rollback: %w (manual restore from %s)", err, st.snap.BackupRef))
 			} else {
-				done = append(done, "authorized_keys restored")
+				bridged = true
+				done = append(done, "old key re-authorized alongside the new one")
 			}
 		}
-		if st.cutover {
+		if st.cutover && len(errs) == 0 {
 			if _, err := r.Keys.Point(st.oldPath); err != nil {
 				errs = append(errs, fmt.Errorf("repoint client key: %w", err))
 			} else {
 				done = append(done, "client key pointer restored")
 			}
+		}
+		if st.staged && len(errs) == 0 {
+			if err := r.restoreServer(rctx, st, st.snap); err != nil {
+				errs = append(errs, fmt.Errorf("restore authorized_keys: %w (manual restore from %s)", err, st.snap.BackupRef))
+			} else {
+				done = append(done, "authorized_keys restored")
+			}
+		}
+		if st.cutover && !bridged && len(errs) > 0 {
+			// Clients deliberately stay on the new key: it is the one the server is known to
+			// accept after REVOKE. Moving them to the old key now could turn a failed rollback
+			// into an outage.
+			done = append(done, "clients left on the new key (still authorized)")
 		}
 		if st.newPath != "" && len(errs) == 0 {
 			if err := r.Keys.Discard(st.newPath); err != nil {
@@ -408,11 +429,11 @@ func (r *Rotator) rollback(ctx context.Context, st *state, res *Result, step fun
 	}
 }
 
-// restoreServer restores the snapshot through the control session, reconnecting with the old
-// key and then the new key if the session has died.
-func (r *Rotator) restoreServer(ctx context.Context, st *state) error {
+// restoreServer restores snap through the control session, reconnecting with the old key and
+// then the new key if the session has died.
+func (r *Rotator) restoreServer(ctx context.Context, st *state, snap Snapshot) error {
 	if st.server != nil {
-		if err := st.server.Restore(ctx, st.snap); err == nil {
+		if err := st.server.Restore(ctx, snap); err == nil {
 			return nil
 		}
 		_ = st.server.Close()
@@ -429,7 +450,7 @@ func (r *Rotator) restoreServer(ctx context.Context, st *state) error {
 			continue
 		}
 		st.server = srv
-		if err := srv.Restore(ctx, st.snap); err != nil {
+		if err := srv.Restore(ctx, snap); err != nil {
 			lastErr = err
 			continue
 		}

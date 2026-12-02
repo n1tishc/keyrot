@@ -49,8 +49,11 @@ type Endpoint struct {
 	// Backend selects where this endpoint's authorized keys live:
 	//   "authorized_keys" (default) - ~/.ssh/authorized_keys edited over SFTP
 	//   "aws-transfer"              - AWS Transfer Family service-managed user (see AWSTransfer)
+	//   "ssm"                       - authorized_keys on a server we operate, edited through AWS
+	//                                 Systems Manager Run Command (see SSM)
 	Backend     string       `yaml:"backend"`
 	AWSTransfer *AWSTransfer `yaml:"aws_transfer"`
+	SSM         *SSMNode     `yaml:"ssm"`
 
 	// PasswordFile holds the FTPS login password (FTPS sends USER/PASS inside TLS as well as
 	// the client certificate). The file must be 0600.
@@ -93,7 +96,17 @@ type AS2 struct {
 const (
 	BackendAuthorizedKeys = "authorized_keys"
 	BackendAWSTransfer    = "aws-transfer"
+	BackendSSM            = "ssm"
 )
+
+// SSMNode locates a managed node (EC2 "i-…" or hybrid "mi-…") for the ssm backend.
+type SSMNode struct {
+	Region     string `yaml:"region"`
+	InstanceID string `yaml:"instance_id"`
+}
+
+// IsSSM reports whether the endpoint uses the Systems Manager backend.
+func (e Endpoint) IsSSM() bool { return e.Backend == BackendSSM }
 
 // AWSTransfer locates a Transfer Family user. The SFTP host/port/account fields of the endpoint
 // still describe how to connect for verification (host = server endpoint, port 22,
@@ -249,6 +262,10 @@ func (inv *Inventory) validate() error {
 		case BackendAWSTransfer:
 			if e.AWSTransfer == nil || e.AWSTransfer.Region == "" || e.AWSTransfer.ServerID == "" {
 				errs = append(errs, fmt.Errorf("%s: backend aws-transfer needs aws_transfer.region and aws_transfer.server_id", where))
+			}
+		case BackendSSM:
+			if e.SSM == nil || e.SSM.Region == "" || e.SSM.InstanceID == "" {
+				errs = append(errs, fmt.Errorf("%s: backend ssm needs ssm.region and ssm.instance_id", where))
 			}
 		default:
 			errs = append(errs, fmt.Errorf("%s: unknown backend %q", where, e.Backend))

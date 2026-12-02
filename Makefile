@@ -153,6 +153,28 @@ aws-trust: build ## Pin the server host key using the fingerprint from the AWS A
 aws-down: ## DESTROY all AWS resources (stops the hourly Transfer Family charge)
 	$(TF) destroy
 
+# ---------------------------------------------------------------- AWS Systems Manager (optional)
+# Registers the lab container internal-gw as an SSM hybrid node. No hourly charge: Run Command
+# on hybrid nodes is pay-per-use (about $0.002 per command; a rotation is a cent or two).
+TF_SSM := terraform -chdir=terraform/ssm
+
+.PHONY: ssm-validate
+ssm-validate: ## terraform validate + fmt check for the SSM lab - no AWS calls
+	$(TF_SSM) init -backend=false -input=false >/dev/null
+	$(TF_SSM) validate
+	$(TF_SSM) fmt -check
+
+.PHONY: ssm-up
+ssm-up: build ## Create the SSM role + activation, start internal-gw and register it (needs AWS credentials)
+	$(TF_SSM) init -input=false >/dev/null
+	$(TF_SSM) apply
+	./lab/ssm/up.sh
+
+.PHONY: ssm-down
+ssm-down: ## Deregister internal-gw, remove it, destroy the SSM role + activation
+	./lab/ssm/down.sh
+	$(TF_SSM) destroy
+
 .PHONY: clean
 clean: ## Remove build output
 	rm -rf bin

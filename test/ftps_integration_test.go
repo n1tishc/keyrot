@@ -145,7 +145,9 @@ func TestFTPSRollbackDrill(t *testing.T) {
 	before := vendorTrust(t, "vendor-d")
 	oldTarget, _ := os.Readlink(filepath.Join(inv.KeysDir(), "vendor-d.current"))
 
+	waitJob := startJob(t, "vendor-d", 5*time.Second)
 	r := keyrot(t, "rotate", "--host", "vendor-d", "--grace", "0", "--drill-fail-at", "VERIFY_REVOKED", "--json")
+	waitJob()
 	if r.code != 1 {
 		t.Fatalf("drill exit = %d, want 1\n%s%s", r.code, r.stdout, r.stderr)
 	}

@@ -143,6 +143,18 @@ for v in "${VENDORS[@]}"; do
     | awk -v h="[$LAB_HOST]:$(port_of "$v")" 'NF>=2 {print h, $1, $2}' >> "$KNOWN_HOSTS_TMP"
 done
 
+# internal-gw: our own SFTP gateway, managed through AWS SSM (only when `make ssm-up` started it).
+if [[ "$(docker inspect -f '{{.State.Health.Status}}' keyrot-internal-gw 2>/dev/null)" == healthy ]]; then
+  log "internal-gw (SSM-managed): seeding authorized_keys and known_hosts"
+  gen_key "$KEYS_DIR/internal-gw/initial_ed25519" ed25519 0 "svc_edt@edt-platform created=$(days_ago 100) host=internal-gw"
+  cat "$KEYS_DIR/internal-gw/initial_ed25519.pub" | docker exec -i -u svc_edt keyrot-internal-gw sh -c \
+    'umask 077 && cat > ~/.ssh/authorized_keys.seed && mv -f ~/.ssh/authorized_keys.seed ~/.ssh/authorized_keys \
+     && chmod 700 ~/.ssh && rm -f ~/.ssh/authorized_keys.keyrot-bak-* ~/.ssh/*.keyrot.tmp'
+  ln -sfn internal-gw/initial_ed25519 "$KEYS_DIR/internal-gw.current"
+  docker exec keyrot-internal-gw sh -c 'cat /etc/ssh/keys/ssh_host_*_key.pub' \
+    | awk -v h="[$LAB_HOST]:2225" 'NF>=2 {print h, $1, $2}' >> "$KNOWN_HOSTS_TMP"
+fi
+
 mv -f "$KNOWN_HOSTS_TMP" "$KEYS_DIR/known_hosts"
 chmod 644 "$KEYS_DIR/known_hosts"
 trap - EXIT

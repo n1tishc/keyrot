@@ -132,6 +132,7 @@ key fingerprint. Common causes:
 | `Failed publickey … SHA256:X` (no "refused") | key X is not in the file sshd reads | check `AuthorizedKeysFile` (vendors often use a central `/etc/ssh/authorized_keys/%u`) |
 | `userauth_pubkey: key type ssh-rsa not in PubkeyAcceptedAlgorithms` | algorithm disabled server-side | rotate to ed25519 / rsa-sha2-* |
 | `User svc_edt not allowed because …` | `AllowUsers`/`DenyGroups`, account locked/expired | vendor account admin |
+| `User svc_edt not allowed because account is locked` | password field starts with `!` (`passwd -l`) and sshd runs without PAM; it then refuses **key** logins too | `usermod -p '*' svc_edt` (no usable password, not locked). Hit for real while building the SSM lab node. |
 
 Client side, confirm *which* key we offered and whether it was accepted:
 ```bash
@@ -165,6 +166,18 @@ openssl s_client -starttls ftp -connect localhost:2124 -cert lab/.keys/vendor-d.
 * In the list but still rejected: see the [RCA](#rca-ftps-new-certificate-rejected-during-overlap).
 * Every customer of the vendor failing at once, `500 OOPS: SSL: could not load verify file`: their
   trust file is empty or unreadable. That's their outage, not ours.
+
+### SSM backend (`backend: ssm`)
+| Symptom | Cause | Fix |
+|---|---|---|
+| `AccessDeniedException … explicit deny in a service control policy` | an AWS Organizations SCP blocks SSM in that region (the lab account only allows `us-east-2`) | use an allowed region; ask the cloud platform team |
+| `InvalidInstanceId` | node not registered, offline, or agent stopped | `aws ssm describe-instance-information`; check `PingStatus`; restart `amazon-ssm-agent` |
+| `ssm command Failed (exit 3): no such user` | the account doesn't exist on that node | check `account` in the inventory |
+| `ssm command TimedOut` / `context deadline exceeded` | agent busy or the node lost connectivity to SSM endpoints | check node egress to `ssm.*`, `ssmmessages.*`, `ec2messages.*` |
+| PREFLIGHT ok, baseline transfer `AUTH_FAILED` | SSM worked (IAM path), SSH didn't: a node-side SSH problem | read the node's sshd log (e.g. the locked-account case above) |
+
+Every command keyrot sends carries the comment `keyrot <run id>`, so the SSM console's command
+history lines up with `.keyrot/audit.log.jsonl`.
 
 ### Host key mismatch (`HOST_KEY_MISMATCH`)
 **Never "just accept" it.** keyrot fails closed and sends no credentials. Either the vendor rotated
@@ -411,3 +424,67 @@ and verification failed with "self-signed certificate", which the server reports
 * Read-back verification (the certificate is installed) and verification by real transfer (the
   certificate actually works) catch different failures. This one passed the first and failed the
   second.
+
+---
+
+## RCA: rollback opened an authentication gap
+
+> Found while running the SSM backend against a real hybrid node. All output below is real.
+
+### Summary
+A rollback drill (`--drill-fail-at VERIFY_REVOKED`) on `internal-gw` reported **rollback OK**, but a
+transfer job running at the same time failed **14 times over ~2 seconds**. Rollback restored
+`authorized_keys` (removing the new key) *before* repointing clients back to the old key, so for the
+duration of one restore the key every job was using was not authorized. The flaw had always been in
+the rollback ordering for both engines (SSH keys and certificates). It only became visible when the
+control channel got slow: milliseconds over SFTP, seconds through SSM Run Command.
+
+### Impact
+* A rollback, the safety net, caused failed transfers. In production these would be retried or
+  alerted on, but "rollback is safe to run at any time" was not true.
+* The integration drills never caught it because no job was running during them.
+
+### Detection
+```
+  ROLLBACK        ok    authorized_keys restored; client key pointer restored; new key discarded; old key verified (auth + transfer)
+# transfer job running at the same time:
+12:16:29.250  attempt 52 ok, now using key SHA256:YR05kNhJ…
+12:16:32.971  attempt 75 FAILED with key SHA256:YR05kNhJ…: svc_edt@localhost:2225: authentication failed: server rejected the key
+12:16:33.120  attempt 76 FAILED with key SHA256:YR05kNhJ…: … server rejected the key
+…                                                                     (14 failures, all with the NEW key)
+```
+
+### Root cause
+After CUTOVER, jobs use the new key. Rollback did (1) restore the snapshot (old key only), then
+(2) repoint `<endpoint>.current` to the old key. Between (1) and (2), every job connected with a
+key that was no longer authorized. A forward rotation never has this gap, because STAGE adds before
+CUTOVER moves and REVOKE removes only after. Rollback didn't apply the same discipline to itself.
+
+### Resolution
+Rollback now mirrors the forward rotation's overlap. If clients have cut over:
+1. **bridge**: write snapshot + new key, so both keys work;
+2. repoint clients to the old key;
+3. write the exact snapshot (byte for byte, as before).
+
+If the bridge itself fails, clients stay on the new key, which the server is known to accept, and
+the rollback is reported as failed for manual action instead of creating an outage. The same fix
+applies to certificate rotation: the partner trust list is bridged as snapshot + new certificate.
+
+After the fix, same drill, same job:
+```
+  ROLLBACK        ok    old key re-authorized alongside the new one; client key pointer restored; authorized_keys restored; new key discarded; old key verified (auth + transfer)
+transfers: 185 ok, 0 failed
+```
+
+### Preventive actions
+* Unit tests `TestNoAuthGapDuringRotationOrRollback` (SSH) and
+  `TestNoTrustGapDuringRotationOrRollback` (certificates) check the invariant after **every**
+  server change and **every** client repoint, for a successful run and a failure at each step.
+  Both fail against the old code.
+* The SFTP and FTPS rollback drills in the integration suite now run a transfer job throughout and
+  require 0 failures.
+
+### Lessons
+* A guarantee ("zero downtime") has to hold for the *recovery* path too, and tests must exercise
+  the recovery path under load, not just check the end state.
+* Fast infrastructure hides ordering bugs. A slower control channel made this one visible.

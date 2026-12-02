@@ -20,6 +20,7 @@ import (
 // fakePartner is a trust list in memory; fakeProber accepts exactly the certificates in it,
 // which is how vsftpd's CA file and an AS2 partnership behave.
 type fakePartner struct {
+	onPut   func()
 	mu      sync.Mutex
 	bundle  []byte
 	puts    int
@@ -42,6 +43,11 @@ func (p *fakePartner) Put(_ context.Context, b []byte) error {
 	}
 	if !p.ignore {
 		p.bundle = append([]byte(nil), b...)
+	}
+	if p.onPut != nil {
+		p.mu.Unlock()
+		p.onPut()
+		p.mu.Lock()
 	}
 	return nil
 }
@@ -280,5 +286,48 @@ esac
 	bad := CommandPartner{Argv: []string{script, "nope"}}
 	if _, err := bad.Get(context.Background()); err == nil || !strings.Contains(err.Error(), "bad op") {
 		t.Fatalf("hook stderr should surface in the error, got %v", err)
+	}
+}
+
+// pointerStore wraps FileStore to observe repoints.
+type pointerStore struct {
+	FileStore
+	onPoint func()
+}
+
+func (s pointerStore) Point(dir string) (string, error) {
+	prev, err := s.FileStore.Point(dir)
+	if s.onPoint != nil {
+		s.onPoint()
+	}
+	return prev, err
+}
+
+// Zero-downtime invariant through rotation and every rollback: the certificate jobs load from
+// <endpoint>.current is always in the partner's trust list.
+func TestNoTrustGapDuringRotationOrRollback(t *testing.T) {
+	for _, failAt := range []rotate.Step{"", rotate.StepStage, rotate.StepVerifyNew, rotate.StepCutover, rotate.StepRevoke, rotate.StepVerifyRevoked} {
+		t.Run("fail-at-"+string(failAt), func(t *testing.T) {
+			f := newFixture(t)
+			var gaps []string
+			check := func(what string) func() {
+				return func() {
+					cur, err := f.store.Current()
+					if err == nil && !tlsx.BundleContains(f.partner.bundle, cur.Fingerprint()) {
+						gaps = append(gaps, what+": current certificate not trusted")
+					}
+				}
+			}
+			f.partner.onPut = check("trust change")
+			r := f.rotator(failAt)
+			r.Store = pointerStore{FileStore: f.store, onPoint: check("client repoint")}
+			res := r.Run(context.Background())
+			if failAt != "" && !res.RolledBack {
+				t.Fatalf("expected a rolled-back failure: %+v", res)
+			}
+			if len(gaps) > 0 {
+				t.Fatalf("transfers would fail during the run:\n%s", strings.Join(gaps, "\n"))
+			}
+		})
 	}
 }

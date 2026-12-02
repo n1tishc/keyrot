@@ -4,6 +4,8 @@
 #   vendor-b  -> localhost:2222   SFTP
 #   vendor-c  -> localhost:2223   SFTP
 #   vendor-d  -> localhost:2124   FTPS (explicit, mutual TLS; passive ports 21000-21009)
+#   internal-gw -> localhost:2225 SFTP gateway we operate, managed via AWS SSM (profile "ssm",
+#                                 started only by `make ssm-up`; needs an SSM hybrid activation)
 #
 # Each runs sshd as the service account `svc_edt` (home: /config). /config lives in a *named
 # volume* (not a bind mount) so Linux ownership/mode semantics - which sshd's StrictModes depends
@@ -69,7 +71,26 @@ services:
       start_period: 3s
     restart: unless-stopped
 
+  internal-gw:
+    profiles: ["ssm"]
+    build: ./ssm
+    image: keyrot-lab-ssm:local
+    container_name: keyrot-internal-gw
+    hostname: keyrot-internal-gw
+    ports: ["2225:2222"]
+    env_file: [".keys/ssm.env"]
+    volumes: ["internal-gw-ssm:/var/lib/amazon/ssm", "internal-gw-hostkeys:/etc/ssh/keys"]
+    healthcheck:
+      test: ["CMD-SHELL", "test -s /var/lib/amazon/ssm/registration && pgrep -x sshd >/dev/null"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+      start_period: 5s
+    restart: unless-stopped
+
 volumes:
+  internal-gw-ssm:
+  internal-gw-hostkeys:
   vendor-d-state:
   vendor-a-config:
   vendor-b-config:

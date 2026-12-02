@@ -32,3 +32,4 @@ terraform/**/*.tfstate.*
 terraform/**/build/
 terraform/**/*.tfplan
 inventory.aws.yaml
+inventory.ssm.yaml

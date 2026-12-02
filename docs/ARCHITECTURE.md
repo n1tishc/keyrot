@@ -124,13 +124,23 @@ read-only upload directory.
 
 On any failure from STAGE on, rollback:
 
-1. **Restores `authorized_keys` byte-for-byte** from the snapshot taken in PREFLIGHT (also saved as
+1. **If clients had already cut over, it bridges first**: the snapshot *plus* the new key is
+   written, so both keys work again. This is the overlap period in reverse.
+2. **Repoints `<endpoint>.current`** at the old key (if cutover happened).
+3. **Restores `authorized_keys` byte-for-byte** from the snapshot taken in PREFLIGHT (also saved as
    `~/.ssh/authorized_keys.keyrot-bak-<run>` on the server and in `.keyrot/backups/` locally). It
    restores the snapshot rather than "removing the new key", so anything else on the server
    (vendor monitoring keys, options, comments) is untouched.
-2. **Repoints `<endpoint>.current`** at the old key (if cutover happened).
-3. **Discards the new private key** (it never went into service).
-4. **Verifies the old key authenticates** (and reports whether a transfer works too).
+4. **Discards the new private key** (it never went into service).
+5. **Verifies the old key authenticates** (and reports whether a transfer works too).
+
+Order matters. Restoring the exact snapshot *before* moving clients back removes the key every job
+is using, and they fail until the repoint. Over SFTP that window was milliseconds and never showed
+up. Through SSM it was two seconds and 14 failed transfers
+([RCA](RUNBOOK.md#rca-rollback-opened-an-authentication-gap)). The invariant is now a unit test for
+both engines: after every server change and every client repoint, the credential that
+`<endpoint>.current` points at is accepted by the server. If the bridge step itself fails, clients
+are deliberately left on the new key, which is the one the server is known to accept.
 
 The subtle part is *how* keyrot can still write to the server after REVOKE has already removed the
 old key. The **control session** is opened with the old key in PREFLIGHT and held open for the whole
@@ -154,15 +164,23 @@ mid-rotation):
 
 ## Backends
 
-| | `authorized_keys` (lab vendors) | `aws-transfer` (AWS Transfer Family) |
-|---|---|---|
-| Key store | `~/.ssh/authorized_keys` on the server | service-managed user's key list (API) |
-| Control channel | SFTP session opened with the **old** key, held open | IAM credentials (independent of the SSH key) |
-| STAGE / REVOKE | atomic file rewrite (temp + `posix-rename`) | `ImportSshPublicKey` / `DeleteSshPublicKey` |
-| Snapshot / Restore | file bytes + mode; restore byte-for-byte | key list; restore = reconcile (import missing, delete extra) |
-| Preflight | StrictModes permission check + baseline transfer | API access to the user + baseline transfer |
-| VERIFY_* | SFTP round trip, strict `known_hosts` | same; "old key rejected" retried for up to 30 s (revocation is eventually consistent) |
-| Host key trust | collected out of band via `docker exec` | `host_key_fingerprint` from the AWS API → `keyrot hostkey accept` |
+| | `authorized_keys` (lab vendors) | `aws-transfer` (AWS Transfer Family) | `ssm` (servers we operate) |
+|---|---|---|---|
+| Key store | `~/.ssh/authorized_keys` on the server | service-managed user's key list (API) | `~/.ssh/authorized_keys` on our server |
+| Control channel | SFTP session opened with the **old** key, held open | IAM credentials (independent of the SSH key) | IAM → SSM Run Command (`AWS-RunShellScript`), agent on the node; no inbound SSH needed |
+| STAGE / REVOKE | atomic file rewrite (temp + `posix-rename`) | `ImportSshPublicKey` / `DeleteSshPublicKey` | atomic rewrite on the node (temp in the same dir, `chown`, `chmod`, `mv`); content travels base64, never as shell text |
+| Snapshot / Restore | file bytes + mode; restore byte-for-byte | key list; restore = reconcile (import missing, delete extra) | file bytes + mode; restore byte-for-byte; backup copy on the node |
+| Preflight | StrictModes permission check + baseline transfer | API access to the user + baseline transfer | node answers Run Command + StrictModes check (`stat`) + baseline transfer |
+| VERIFY_* | SFTP round trip, strict `known_hosts` | same; "old key rejected" retried for up to 30 s (revocation is eventually consistent) | SFTP round trip, strict `known_hosts` |
+| Host key trust | collected out of band via `docker exec` | `host_key_fingerprint` from the AWS API → `keyrot hostkey accept` | collected out of band (lab: `docker exec`; production: Run Command `cat /etc/ssh/*.pub`) |
+| Audit trail | keyrot JSONL | keyrot JSONL + CloudTrail | keyrot JSONL + SSM command history (comment `keyrot <run id>`) + CloudTrail |
+
+The `ssm` backend is for SFTP servers we run ourselves (gateways, on-prem MFT nodes, EC2), not
+for vendors. It works for EC2 and for **hybrid** nodes (`mi-…`) registered with an activation.
+Least privilege for the operator is `ssm:SendCommand` on the `AWS-RunShellScript` document and on
+managed nodes tagged `Project=keyrot`, plus `ssm:GetCommandInvocation`. The activation's tags
+propagate to the node, which is what makes the tag condition work (`terraform/ssm`,
+`operator_policy_json` output).
 
 The scheduled AWS audit (EventBridge Scheduler → Lambda → CloudWatch → alarm) reuses
 `internal/audit` unchanged. The Lambda feeds it Transfer Family keys, with age taken from the `created=`
@@ -243,6 +261,8 @@ Design notes, all learned against the real server:
   standing in for a vendor API or change ticket. keyrot never trusts the hook's exit code alone and
   always reads the list back. A hook backed by a human-completed ticket would need a polling `get`
   with a timeout, which isn't implemented.
+* The `ssm` backend has no CI coverage (CI has no AWS credentials). It was exercised live against
+  a hybrid node, and its unit tests use a fake SSM API that simulates the node's file.
 * Private keys are stored unencrypted on disk (as most unattended SFTP clients do). Production
   would use an HSM/KMS-backed agent or a secrets manager.
 

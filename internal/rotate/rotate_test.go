@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"golang.org/x/crypto/ssh"
@@ -32,6 +33,13 @@ type fakeHost struct {
 	sessionDead   bool // control session dies: Restore via existing session fails
 	opens         int
 	backups       int
+	onChange      func() // called after every change to the server's keys
+}
+
+func (h *fakeHost) changed() {
+	if h.onChange != nil {
+		h.onChange()
+	}
 }
 
 func (h *fakeHost) authorized(s ssh.Signer) bool {
@@ -58,6 +66,7 @@ func (s fakeServer) Add(_ context.Context, pub ssh.PublicKey, c string) error {
 		return s.h.failAdd
 	}
 	s.h.content = sshx.AppendKey(s.h.content, pub, c)
+	s.h.changed()
 	return nil
 }
 func (s fakeServer) Remove(_ context.Context, fp string) error {
@@ -68,6 +77,7 @@ func (s fakeServer) Remove(_ context.Context, fp string) error {
 		return nil
 	}
 	s.h.content, _ = sshx.RemoveKey(s.h.content, fp)
+	s.h.changed()
 	return nil
 }
 func (s fakeServer) Restore(_ context.Context, snap Snapshot) error {
@@ -76,6 +86,7 @@ func (s fakeServer) Restore(_ context.Context, snap Snapshot) error {
 		return errors.New("session closed")
 	}
 	s.h.content = append([]byte(nil), snap.Content...)
+	s.h.changed()
 	return nil
 }
 func (s fakeServer) Close() error { return nil }
@@ -124,6 +135,7 @@ type fakeKeys struct {
 	n         int
 	discarded []string
 	failPoint bool
+	onPoint   func()
 }
 
 func newSigner(t *testing.T) ssh.Signer {
@@ -150,6 +162,9 @@ func (k *fakeKeys) Point(p string) (string, error) {
 	}
 	prev := k.current
 	k.current = p
+	if k.onPoint != nil {
+		k.onPoint()
+	}
 	return prev, nil
 }
 func (k *fakeKeys) Discard(p string) error { k.discarded = append(k.discarded, p); return nil }
@@ -330,5 +345,32 @@ func TestDryRunChangesNothing(t *testing.T) {
 	h.assertOriginalState(t, orig)
 	if h.keys.n != 0 || h.host.backups != 0 {
 		t.Error("dry run generated a key or wrote a backup")
+	}
+}
+
+// The zero-downtime invariant: at every instant (after every server change and every client
+// repoint), the key jobs would load from <endpoint>.current is authorized on the server. It must
+// hold through a successful rotation AND through a rollback after clients have cut over.
+func TestNoAuthGapDuringRotationOrRollback(t *testing.T) {
+	for _, failAt := range []Step{"", StepStage, StepVerifyNew, StepCutover, StepRevoke, StepVerifyRevoked} {
+		t.Run("fail-at-"+string(failAt), func(t *testing.T) {
+			h := newHarness(t)
+			var gaps []string
+			check := func(what string) func() {
+				return func() {
+					if !h.host.authorized(h.keys.keys[h.keys.current]) {
+						gaps = append(gaps, fmt.Sprintf("%s: client key %q not authorized", what, h.keys.current))
+					}
+				}
+			}
+			h.host.onChange, h.keys.onPoint = check("server change"), check("client repoint")
+			res := h.runCfg(t, Config{FailAt: failAt})
+			if failAt != "" && !res.RolledBack {
+				t.Fatalf("expected a rolled-back failure: %+v", res)
+			}
+			if len(gaps) > 0 {
+				t.Fatalf("transfers would fail during the run:\n%s", strings.Join(gaps, "\n"))
+			}
+		})
 	}
 }

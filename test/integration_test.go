@@ -110,6 +110,28 @@ func authorizedKeys(t *testing.T, inv *inventory.Inventory, name string) []byte 
 	return data
 }
 
+// startJob runs `keyrot transfer` against host in a loop (what a production job does: re-read
+// <endpoint>.current on every attempt) and returns a function that waits for it and fails the
+// test if any transfer failed.
+func startJob(t *testing.T, host string, d time.Duration) func() string {
+	t.Helper()
+	job := exec.Command(bin, "-i", filepath.Join(repoRoot, "inventory.yaml"),
+		"transfer", "--host", host, "--duration", d.String(), "--interval", "50ms")
+	var out bytes.Buffer
+	job.Stdout, job.Stderr = &out, &out
+	if err := job.Start(); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(time.Second)
+	return func() string {
+		t.Helper()
+		if err := job.Wait(); err != nil || !strings.Contains(out.String(), ", 0 failed") {
+			t.Fatalf("transfer job saw failures: %v\n%s", err, out.String())
+		}
+		return out.String()
+	}
+}
+
 func TestMain(m *testing.M) {
 	if _, err := os.Stat(bin); err != nil {
 		panic("build the CLI first: make build (" + err.Error() + ")")
@@ -209,7 +231,11 @@ func TestRotateRollbackDrill(t *testing.T) {
 	before := authorizedKeys(t, inv, "vendor-b")
 	oldTarget, _ := os.Readlink(inv.CurrentKeyPath(e))
 
+	// A job keeps transferring through the whole drill: rollback must not open an auth gap
+	// either (clients are moved back before the new key is removed).
+	waitJob := startJob(t, "vendor-b", 6*time.Second)
 	r := keyrot(t, "rotate", "--host", "vendor-b", "--force", "--grace", "0", "--drill-fail-at", "VERIFY_REVOKED", "--json")
+	waitJob()
 	if r.code != 1 {
 		t.Fatalf("drill exit = %d, want 1\n%s%s", r.code, r.stdout, r.stderr)
 	}

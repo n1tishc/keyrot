@@ -45,6 +45,12 @@ make demo      # scan -> audit -> rotate-all (while a transfer job runs) -> audi
   zero-downtime rotation, against a real vsftpd. The vendor's trust list is changed through a
   pluggable `trust_exchange` hook and verified by reading it back. Server certificates are pinned
   (SPKI) and fail closed on change.
+* **AWS Systems Manager backend**: for SFTP servers *we* operate, keyrot edits `authorized_keys`
+  through SSM Run Command, so the control channel is IAM rather than the key being rotated.
+  Exercised live against a hybrid-registered lab node.
+* **Rollback keeps the overlap too**: if clients already cut over, rollback re-authorizes the old
+  credential alongside the new one *before* moving clients back. A live SSM drill showed why
+  ([RCA](docs/RUNBOOK.md#rca-rollback-opened-an-authentication-gap)).
 * **Audit trail**: every state-changing step is appended to a JSONL log (fsync per event).
 * **KPI report**: one static HTML page with key age buckets, keys due, violations by type, rotation
   success rate, mean rotation time and last rotation per vendor.
@@ -256,6 +262,47 @@ Key age uses the `created=` tag keyrot stamps into every key comment (authorized
 timestamp), falling back to first-seen for legacy keys. Rotation success rate excludes rollback
 drills. Both are computed by a pure, unit-tested `report.Build`.
 
+## AWS Systems Manager backend (optional, servers we operate)
+
+For SFTP servers that belong to *us* (gateways, on-prem MFT nodes, EC2), keyrot can edit
+`authorized_keys` through **SSM Run Command** instead of over SSH:
+
+* the control channel is IAM, independent of the SSH key being rotated, and the server needs no
+  inbound SSH for administration;
+* every command is in the SSM command history and CloudTrail, tagged `keyrot <run id>`;
+* verification is still a real SFTP round trip with strict host key checking.
+
+The lab node `internal-gw` is a Debian container with sshd and the AWS SSM agent, registered as a
+**hybrid managed node** (`mi-…`) with a single-use, 24-hour activation.
+
+```bash
+make ssm-up      # terraform: IAM role + activation (us-east-2); start + register internal-gw; inventory.ssm.yaml
+./bin/keyrot -i inventory.ssm.yaml scan --all
+./bin/keyrot -i inventory.ssm.yaml rotate --host internal-gw
+make ssm-down    # deregister the node, remove the container, terraform destroy
+```
+
+Live run (account details omitted):
+```
+  STAGE           ok    old + new keys both authorized (overlap); backup ~svc_edt/.ssh/authorized_keys.keyrot-bak-… (on mi-03cf4dd8d6d3ff7bc), …
+  VERIFY_NEW      ok    65536 bytes round-tripped, sha256 95c139a7af29…
+  …
+SUCCESS  internal-gw rotated in 12.664s
+# transfer job running at the same time:
+transfers: 155 ok, 0 failed | SHA256:QGqeXYnnRMy/×51 | SHA256:VWtOATXZkp9N×104
+```
+
+The live test created the same IAM role and activation as `terraform/ssm` through the AWS API
+directly, then deleted them. The Terraform itself is checked by `make ssm-validate` in CI.
+
+> **Cost:** registering hybrid nodes is free, and nothing here bills by the hour. Run Command on
+> hybrid nodes is pay-as-you-go at about $0.002 per command. A rotation is 9 commands, a rollback
+> drill 13. The whole live test, 69 commands, came to about $0.14. CI does not run this (no AWS
+> credentials), so it is covered by unit tests with a fake SSM API.
+
+Rotation takes ~12 s instead of ~2 s because every step is a Run Command round trip. That
+slowness is what exposed a real ordering bug in rollback, now fixed and covered by tests.
+
 ## AWS Transfer Family backend (optional)
 
 > **Cost warning:** an AWS Transfer Family server is billed **per hour while it exists**, used or
@@ -323,6 +370,8 @@ would otherwise resurrect revoked keys.
 | `make ansible-check` / `ansible-rotate` | Ansible rotation (dry run / real)                |
 | `make break-vendor-c` / `fix-vendor-c` | inject / repair the StrictModes fault on vendor-c  |
 | `make rotate-vendor-b-hostkey` | vendor-b regenerates its server host keys                  |
+| `make ssm-up` / `ssm-down` | register / deregister the SSM-managed `internal-gw` (needs AWS credentials) |
+| `make check-keys` | fail if private key material is in git history |
 | `make rotate-vendor-d-servercert` / `vendor-d-pin` | vendor-d replaces its FTPS server certificate / print its pin out of band |
 
 ## Design decisions
@@ -337,8 +386,8 @@ would otherwise resurrect revoked keys.
 * **Verify by transfer, not by login.** A key "works" when it can round-trip a file with a matching
   SHA-256, and a revoked key "is revoked" only when the server *rejects* it at authentication.
 * **Rotation logic behind interfaces** (`Server`, `Prober`, `ClientKeys`), so every failure/rollback
-  path is unit tested with fakes. The same state machine drives both backends: `authorized_keys`
-  over SFTP, and AWS Transfer Family's `ImportSshPublicKey` / `DeleteSshPublicKey`.
+  path is unit tested with fakes. The same state machine drives three backends: `authorized_keys`
+  over SFTP, AWS Transfer Family's `ImportSshPublicKey` / `DeleteSshPublicKey`, and SSM Run Command.
 * **The tool earns trust from evidence it can show.** Zero downtime is asserted by a transfer loop
   in CI (0 failures), rollback by a drill against a real server, and the RCA by captured `ssh -vvv`
   and sshd logs.
@@ -359,3 +408,4 @@ would otherwise resurrect revoked keys.
 - [x] Slice 5 – KPI report
 - [x] Slice 6 – AWS Transfer Family backend + scheduled audit Lambda (written and validated in CI; not applied)
 - [x] Slice 7 – FTPS client certificate rotation (mutual TLS), server certificate pinning
+- [x] Slice 8 – AWS Systems Manager backend (run live against a hybrid node, then torn down); rollback keeps the overlap

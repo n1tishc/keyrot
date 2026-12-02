@@ -316,7 +316,30 @@ func (r *Rotator) rollback(ctx context.Context, st *state, res *rotate.Result, s
 	err := step(rotate.StepRollback, func() (string, error) {
 		var errs []error
 		var done []string
-		if st.staged {
+		// Clients already use the NEW certificate: bridge first (snapshot + new), move clients
+		// back, then restore the exact snapshot - never a moment where the certificate jobs load
+		// is untrusted.
+		bridged := false
+		if st.staged && st.cutover {
+			bridge := append(tlsx.BundleCerts(st.snap), st.new.Cert)
+			if err := r.put(rctx, withoutDup(bridge), []string{fp(st.old), fp(st.new)}, nil); err != nil {
+				errs = append(errs, fmt.Errorf("re-trust old certificate for rollback: %w (manual restore from %s)", err, res.BackupRef))
+			} else {
+				bridged = true
+				done = append(done, "old certificate trusted again alongside the new one")
+			}
+		}
+		if st.cutover && len(errs) == 0 {
+			if _, err := r.Store.Point(st.old.Dir); err != nil {
+				errs = append(errs, fmt.Errorf("repoint client certificate: %w", err))
+			} else {
+				done = append(done, "client certificate pointer restored")
+			}
+		}
+		if st.cutover && !bridged && len(errs) > 0 {
+			done = append(done, "clients left on the new certificate (still trusted)")
+		}
+		if st.staged && len(errs) == 0 {
 			err := r.Partner.Put(rctx, st.snap)
 			if err == nil {
 				var got []byte
@@ -328,13 +351,6 @@ func (r *Rotator) rollback(ctx context.Context, st *state, res *rotate.Result, s
 				errs = append(errs, fmt.Errorf("restore partner trust list: %w (manual restore from %s)", err, res.BackupRef))
 			} else {
 				done = append(done, "partner trust list restored")
-			}
-		}
-		if st.cutover {
-			if _, err := r.Store.Point(st.old.Dir); err != nil {
-				errs = append(errs, fmt.Errorf("repoint client certificate: %w", err))
-			} else {
-				done = append(done, "client certificate pointer restored")
 			}
 		}
 		if st.generated && len(errs) == 0 {
@@ -402,6 +418,19 @@ func withoutFP(certs []*x509.Certificate, f string) []*x509.Certificate {
 	out := make([]*x509.Certificate, 0, len(certs))
 	for _, c := range certs {
 		if tlsx.Fingerprint(c) != f {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// withoutDup drops repeated certificates, keeping the first occurrence.
+func withoutDup(certs []*x509.Certificate) []*x509.Certificate {
+	seen := map[string]bool{}
+	var out []*x509.Certificate
+	for _, c := range certs {
+		if f := tlsx.Fingerprint(c); !seen[f] {
+			seen[f] = true
 			out = append(out, c)
 		}
 	}

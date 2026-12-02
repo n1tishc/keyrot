@@ -22,6 +22,7 @@ import (
 	"github.com/n1tishc/keyrot/internal/inventory"
 	"github.com/n1tishc/keyrot/internal/rotate"
 	"github.com/n1tishc/keyrot/internal/sshx"
+	"github.com/n1tishc/keyrot/internal/ssmkeys"
 )
 
 type rotateOpts struct {
@@ -207,6 +208,16 @@ func runRotation(ctx context.Context, g *globalOpts, inv *inventory.Inventory, e
 		}
 		r.OpenServer = awstransfer.Open(api, e.AWSTransfer.ServerID, e.Account, e.Name, runID, backups)
 		r.Prober = rotate.SSHProber{Dial: dial, RejectWithin: 30 * time.Second}
+	}
+	if e.IsSSM() {
+		// Same state machine; authorized_keys is edited through SSM Run Command (IAM control
+		// channel), verification is still a real SFTP round trip with strict host key checking.
+		api, err := ssmkeys.NewAPI(ctx, e.SSM.Region)
+		if err != nil {
+			return rotate.Result{Endpoint: e.Name, Account: e.Account, RunID: runID, Status: rotate.StatusFailed,
+				FailedStep: rotate.StepPreflight, Error: err.Error(), Steps: []rotate.StepRecord{}}
+		}
+		r.OpenServer = ssmkeys.Open(api, e.SSM.InstanceID, e.Account, e.Name, runID, backups)
 	}
 	return r.Run(ctx)
 }

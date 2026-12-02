@@ -16,6 +16,7 @@ import (
 	"github.com/n1tishc/keyrot/internal/awstransfer"
 	"github.com/n1tishc/keyrot/internal/inventory"
 	"github.com/n1tishc/keyrot/internal/sshx"
+	"github.com/n1tishc/keyrot/internal/ssmkeys"
 )
 
 // scanResult is what scan learned about one endpoint.
@@ -172,6 +173,9 @@ func scanEndpoint(ctx context.Context, g *globalOpts, inv *inventory.Inventory, 
 	if e.IsAWSTransfer() {
 		return scanTransferFamily(ctx, e, res)
 	}
+	if e.IsSSM() {
+		return scanSSM(ctx, e, res)
+	}
 
 	client, err := g.dialWith(ctx, inv, e, signer)
 	if err != nil {
@@ -219,6 +223,32 @@ func scanTransferFamily(ctx context.Context, e inventory.Endpoint, res scanResul
 			}
 			sk.InUse = k.Pub != nil && k.Fingerprint == res.ClientKeyFP
 			res.Keys = append(res.Keys, sk)
+		}
+	}
+	if err != nil {
+		res.Error, res.ErrorKind = err.Error(), sshx.ErrorKind(err)
+	}
+	return res
+}
+
+// scanSSM reads authorized_keys and the StrictModes paths through Systems Manager Run Command
+// (the node's SSH host key is not involved, so it is not reported here; rotation verifies it).
+func scanSSM(ctx context.Context, e inventory.Endpoint, res scanResult) scanResult {
+	api, err := ssmkeys.NewAPI(ctx, e.SSM.Region)
+	if err == nil {
+		var content []byte
+		var modes []ssmkeys.PathMode
+		content, modes, err = ssmkeys.ReadAuthorizedKeys(ctx, api, e.SSM.InstanceID, e.Account)
+		for _, k := range sshx.ParseAuthorizedKeys(content) {
+			sk := scannedKey{Line: k.Line, Fingerprint: k.Fingerprint, Type: k.Type, Bits: k.Bits, Comment: k.Comment}
+			if k.ParseErr != nil {
+				sk.ParseError = k.ParseErr.Error()
+			}
+			sk.InUse = k.Valid() && k.Fingerprint == res.ClientKeyFP
+			res.Keys = append(res.Keys, sk)
+		}
+		for _, m := range modes {
+			res.Modes = append(res.Modes, scannedMode{Path: m.Path, Mode: m.Mode})
 		}
 	}
 	if err != nil {
