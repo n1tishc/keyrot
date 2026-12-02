@@ -2,15 +2,17 @@
 
 [![ci](https://github.com/n1tishc/keyrot/actions/workflows/ci.yml/badge.svg)](https://github.com/n1tishc/keyrot/actions/workflows/ci.yml)
 
-**SSH key lifecycle automation for enterprise secure file transfer.**
+**Credential lifecycle automation for enterprise secure file transfer: SSH keys and X.509 certificates.**
 
 Enterprise file-transfer (EDT) platforms authenticate to dozens of external vendor SFTP endpoints
 with SSH keys. Those keys sprawl. Nobody knows which keys are on which vendor, weak RSA-2048 keys
 live for years, and departed contractors' keys stay authorized. The same key gets reused across vendors.
 Rotation gets postponed because a botched swap breaks a nightly payment or claims feed.
 
-`keyrot` is a Go CLI that automates the whole lifecycle against a local lab of three vendor SFTP
-servers: **inventory → audit → zero-downtime rotation → verification → reporting**.
+`keyrot` is a Go CLI that automates the whole lifecycle against a local lab of vendor servers
+(three SFTP, one FTPS with mutual TLS): **inventory → audit → zero-downtime rotation →
+verification → reporting**. The same state machine rotates SSH client keys and FTPS client
+certificates.
 
 ![demo](docs/demo.gif)
 
@@ -20,7 +22,7 @@ Requirements: Go 1.27+, Docker with Compose v2, `ssh-keygen`, `make`. For the An
 need `ansible-core` and `ansible-galaxy collection install ansible.posix`.
 
 ```bash
-make lab-up    # 3 vendor SFTP containers, deliberately messy key estate, pinned host keys
+make lab-up    # 3 SFTP + 1 FTPS vendor containers, deliberately messy key/cert estate, pinned server keys
 make demo      # scan -> audit -> rotate-all (while a transfer job runs) -> audit -> report.html
 ```
 
@@ -38,6 +40,11 @@ make demo      # scan -> audit -> rotate-all (while a transfer job runs) -> audi
   isolation, summary table. Includes an **Ansible** playbook doing the same with `--check` support.
 * **Host key change detection**: fails closed on `HOST_KEY_MISMATCH`. Explicit, audited
   `hostkey accept` only after out-of-band confirmation.
+* **FTPS client certificates (mutual TLS)**: the same inventory, audit (`CERT_EXPIRING`,
+  `CERT_EXPIRED`, unknown/duplicate certificates, vendor server certificate expiry) and
+  zero-downtime rotation, against a real vsftpd. The vendor's trust list is changed through a
+  pluggable `trust_exchange` hook and verified by reading it back. Server certificates are pinned
+  (SPKI) and fail closed on change.
 * **Audit trail**: every state-changing step is appended to a JSONL log (fsync per event).
 * **KPI report**: one static HTML page with key age buckets, keys due, violations by type, rotation
   success rate, mean rotation time and last rotation per vendor.
@@ -56,12 +63,15 @@ flowchart LR
     J["transfer jobs"] --> P
     AN["Ansible<br/>rotate.yml"] --> P
   end
-  subgraph vendors["Vendor SFTP endpoints"]
-    A["vendor-a"]
-    B["vendor-b"]
-    C["vendor-c"]
+  subgraph vendors["Vendor endpoints"]
+    A["vendor-a SFTP"]
+    B["vendor-b SFTP"]
+    C["vendor-c SFTP"]
+    D["vendor-d FTPS (mTLS)"]
   end
   K -- "SSH/SFTP, strict known_hosts" --> A & B & C
+  K -- "FTPS, client cert + SPKI pin" --> D
+  K -. "trust_exchange hook (get/put trust list)" .-> D
   AN -- "authorized_key module" --> A & B & C
   J -- "SFTP" --> A & B & C
 ```
@@ -192,6 +202,44 @@ only pins a fingerprint the server is *currently presenting* and that the operat
 out-of-band source. It is audited with operator and ticket. See the
 [runbook](docs/RUNBOOK.md#vendor-announces-host-key-change).
 
+## FTPS client certificates (mutual TLS)
+
+vendor-d ("Delta Logistics") is explicit FTPS where login needs a password **and** a client
+certificate. The vendor allow-lists each customer's own self-signed certificate, so its trust list
+plays the role `authorized_keys` plays for SFTP.
+
+```bash
+./bin/keyrot scan --host vendor-d     # our certificate + everything the vendor trusts for us
+./bin/keyrot audit --host vendor-d    # CERT_EXPIRING (ours, 20 days left), CERT_EXPIRED + UNKNOWN_KEY (a forgotten legacy cert)
+./bin/keyrot rotate --host vendor-d   # same state machine: PREFLIGHT … STAGE (overlap) … VERIFY_REVOKED
+```
+
+```
+  STAGE           ok    partner trusts old + new (overlap); backup .keyrot/backups/vendor-d-trust-….pem
+  VERIFY_NEW      ok    4096 bytes round-tripped over FTPS (PROT P), sha256 6a6a40fb9f7a…
+  CUTOVER         ok    jobs now use the new certificate
+  REVOKE          ok    old certificate removed from the partner trust list
+  VERIFY_REVOKED  ok    old certificate rejected; new: 4096 bytes round-tripped over FTPS (PROT P) …
+# transfer job running at the same time:
+transfers: 68 ok, 0 failed | SHA256:X92f+TDj2of7×7 | SHA256:UTvFBxWW1EPJ×61
+```
+
+* **The vendor's side is a hook, not an assumption.** keyrot cannot edit a vendor's server
+  config the way it edits `authorized_keys`. In real life it is the vendor's MFT admin API, a portal
+  or a change ticket. `trust_exchange` is a two-verb command (`get` prints the trust list, `put FILE`
+  replaces it). keyrot computes every change itself and **reads the list back** to prove it took
+  effect, so a hook that silently does nothing fails STAGE instead of causing an outage at REVOKE.
+  In the lab, [`lab/vendor-ops.sh`](lab/vendor-ops.sh) plays Delta's ops team.
+* **Revocation is real.** Certificates are self-signed and allow-listed individually (no CA), so
+  removing one from the trust list makes the server refuse it in the TLS handshake. VERIFY_REVOKED
+  proves it with a fresh connection.
+* **Vendor server certificates are pinned** in `lab/.keys/tls_pins` (SHA-256 of the SPKI, so a
+  renewal with the same key is not an alarm but a new key is). `make rotate-vendor-d-servercert`
+  then `scan` → `SERVER_CERT_MISMATCH`, and `hostkey show/accept` work exactly as for SSH.
+* Lessons from building it are in the runbook: vsftpd only reads its trust file at start-up unless
+  run per connection, an empty trust file takes the whole server down, and
+  [two certificates with the same subject broke the overlap](docs/RUNBOOK.md#rca-ftps-new-certificate-rejected-during-overlap).
+
 ## KPI report
 
 ```bash
@@ -249,12 +297,16 @@ would otherwise resurrect revoked keys.
 | vendor-a | `localhost:2221` | RSA-2048 (2023)   | weak key size, way past max age               |
 | vendor-b | `localhost:2222` | RSA-4096 (80 days)| due for rotation soon + leftover contractor key |
 | vendor-c | `localhost:2223` | ed25519 (10 days) | same leftover contractor key (duplicate)      |
+| vendor-d | `localhost:2124` (FTPS) | ECDSA P-256 cert, expires in 20 days | vendor still trusts an expired, unknown "legacy-integration" cert |
 
 * Each vendor is `linuxserver/openssh-server` running sshd as the service account `svc_edt`, with
   `LogLevel VERBOSE` so sshd logs the fingerprint of every key it accepts or refuses.
 * Vendor host keys are collected **out of band** (`docker exec`), not with `ssh-keyscan`, and pinned
   in `lab/.keys/known_hosts`. keyrot never connects to a server whose host key it cannot verify.
-* Private keys live only in `lab/.keys/` (gitignored, `0700`/`0600`).
+* vendor-d is vsftpd on Alpine with mutual TLS (`require_cert`, `validate_cert`,
+  `require_ssl_reuse`), run per connection under `tcpsvd` so trust-list changes apply to the next
+  login. Passive data ports are 21000-21009.
+* Private keys and the FTPS password live only in `lab/.keys/` (gitignored, `0700`/`0600`).
 
 | Make target         | What it does                                                         |
 |---------------------|----------------------------------------------------------------------|
@@ -271,6 +323,7 @@ would otherwise resurrect revoked keys.
 | `make ansible-check` / `ansible-rotate` | Ansible rotation (dry run / real)                |
 | `make break-vendor-c` / `fix-vendor-c` | inject / repair the StrictModes fault on vendor-c  |
 | `make rotate-vendor-b-hostkey` | vendor-b regenerates its server host keys                  |
+| `make rotate-vendor-d-servercert` / `vendor-d-pin` | vendor-d replaces its FTPS server certificate / print its pin out of band |
 
 ## Design decisions
 
@@ -289,6 +342,10 @@ would otherwise resurrect revoked keys.
 * **The tool earns trust from evidence it can show.** Zero downtime is asserted by a transfer loop
   in CI (0 failures), rollback by a drill against a real server, and the RCA by captured `ssh -vvv`
   and sshd logs.
+* **One state machine, two credential types.** Certificate rotation (`internal/certrot`) reuses
+  the SSH rotation's steps, result type and audit events, so the report, summary table, Ansible
+  checks and runbook treat both alike. Certificates expire, so their "due" date is `NotAfter`
+  rather than `max_key_age_days`.
 * **Named volumes, not bind mounts** for vendor home directories, so sshd `StrictModes`
   ownership/permission checks behave identically on macOS and Linux CI.
 
@@ -301,3 +358,4 @@ would otherwise resurrect revoked keys.
 - [x] Slice 4 – host key change detection
 - [x] Slice 5 – KPI report
 - [x] Slice 6 – AWS Transfer Family backend + scheduled audit Lambda (written and validated in CI; not applied)
+- [x] Slice 7 – FTPS client certificate rotation (mutual TLS), server certificate pinning

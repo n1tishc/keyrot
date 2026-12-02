@@ -52,6 +52,21 @@ authenticate to external vendor SFTP endpoints, and for diagnosing what goes wro
 6. **Housekeeping.** Remote backups (`authorized_keys.keyrot-bak-*`) are kept for the change's
    retention period, then removed.
 
+### FTPS client certificates
+
+Same commands (`keyrot rotate --host vendor-d`); the differences an operator should know:
+
+* The vendor's trust list is changed through the endpoint's `trust_exchange` hook. If that is a
+  vendor API, check its credentials *before* the window (`<hook> get` must work: `keyrot scan`
+  calls it). If the vendor only accepts certificates by email or portal, agree the change window
+  and have their engineer on the call: STAGE and REVOKE are the two moments they must act.
+* Rotate when `CERT_EXPIRING` appears (`cert_expiry_warning_days`, default 30), not on the last
+  day. An expired certificate fails the baseline check and can no longer be rotated with overlap.
+* `FAILED … rolled back` restores the vendor's trust list from `.keyrot/backups/<endpoint>-trust-<run>.pem`
+  through the same hook. If the hook itself is down, hand that file to the vendor.
+* `UNKNOWN_KEY` / `CERT_EXPIRED` for certificates we don't own: ask the vendor to remove them.
+  keyrot deliberately leaves other entries in their trust list alone.
+
 ### Rollback drill (quarterly)
 
 ```bash
@@ -92,6 +107,8 @@ Start with the `error_kind` keyrot reports; it says which layer failed.
 | `HOST_KEY_UNKNOWN` | transport | no pinned host key for this endpoint |
 | `AUTH_FAILED` | user auth | server rejected our client key |
 | `INSECURE_PERMISSIONS` | server config | `~`, `~/.ssh` or `authorized_keys` is group/world-writable |
+| `SERVER_CERT_MISMATCH` | TLS (FTPS) | server certificate's key doesn't match `tls_pins` (treat like `HOST_KEY_MISMATCH`) |
+| `SERVER_CERT_UNKNOWN` | TLS (FTPS) | no pin for this endpoint |
 
 ### Connectivity / firewall (`UNREACHABLE`, `TIMEOUT`)
 ```bash
@@ -129,6 +146,25 @@ ssh -vvv -i lab/.keys/vendor-c.current -o IdentitiesOnly=yes -p 2223 \
 * `PREFLIGHT … baseline transfer … permission denied`: the account can log in but not write to its
   upload directory, so the endpoint is already broken for real transfers. Not a key problem. keyrot made no
   changes. Vendor must fix the upload directory permissions/quota.
+
+### FTPS: client certificate rejected (`AUTH_FAILED`, TLS alert)
+With mutual TLS the server refuses our certificate *inside the TLS handshake*, so the client sees a
+TLS alert, not an FTP reply: `remote error: tls: certificate required`, `bad certificate`,
+`unknown certificate authority`, or (TLS 1.2) `handshake failure`. `530 Login incorrect` instead
+means the certificate passed and the **password** was refused.
+
+```bash
+./lab/vendor-ops.sh vendor-d get | openssl crl2pkcs7 -nocrl -certfile /dev/stdin | openssl pkcs7 -print_certs -noout
+openssl x509 -in lab/.keys/vendor-d.current/cert.pem -noout -subject -dates -ext subjectKeyIdentifier
+openssl s_client -starttls ftp -connect localhost:2124 -cert lab/.keys/vendor-d.current/cert.pem \
+        -key lab/.keys/vendor-d.current/key.pem </dev/null 2>&1 | grep -E 'Verify|alert|Acceptable'
+```
+* Our certificate not in their list → the vendor never installed it, or a previous change was
+  reverted on their side (`keyrot scan --host vendor-d` shows the list).
+* Expired (`notAfter` in the past): rotate, see `CERT_EXPIRING` in `keyrot audit` to never get here.
+* In the list but still rejected: see the [RCA](#rca-ftps-new-certificate-rejected-during-overlap).
+* Every customer of the vendor failing at once, `500 OOPS: SSL: could not load verify file`: their
+  trust file is empty or unreadable. That's their outage, not ours.
 
 ### Host key mismatch (`HOST_KEY_MISMATCH`)
 **Never "just accept" it.** keyrot fails closed and sends no credentials. Either the vendor rotated
@@ -292,3 +328,86 @@ vendor-c in testing). It also fires when a vendor runs `StrictModes no`, where a
   connection) and a tool (keyrot's rollback relies on it).
 * A container/host restart may "fix" this silently (the lab image re-applies `chmod 700` at start),
   hiding the root cause. Capture evidence before restarting anything.
+
+---
+
+## RCA: FTPS new certificate rejected during overlap
+
+> Found while building the FTPS backend. keyrot's rollback drill caught it before it could reach a
+> real vendor. All output below is real, captured from the lab.
+
+### Summary
+The **second** FTPS rotation of vendor-d failed at VERIFY_NEW: the vendor's server rejected the
+brand-new certificate with TLS alert `unknown certificate authority`, although the read-back proved
+it was in the vendor's trust list. keyrot rolled back automatically. The first rotation had
+succeeded. Root cause: the vendor's TLS stack (OpenSSL) finds a self-signed trust anchor **by
+subject name**. Both of our certificates had the same subject and no Authority Key Identifier, so
+OpenSSL matched the new certificate against the *older* one and failed.
+
+### Impact
+* None in production: caught in the lab, rollback restored the trust list byte for byte and the
+  old certificate was re-verified with a real transfer.
+* Had it shipped: the *first* rotation of every vendor would have worked, and every later one would
+  fail. A slow-burning bug like that tends to surface a year later, during an expiry-driven rotation.
+
+### Detection
+```
+  STAGE           ok    partner trusts old + new (overlap); backup .keyrot/backups/vendor-d-trust-20261202T165814Z-be4b8a.pem
+  VERIFY_NEW      FAIL  new certificate transfer check: authentication failed: server rejected the key:
+                        client certificate rejected by server (remote error: tls: unknown certificate authority)
+  ROLLBACK        ok    partner trust list restored; new certificate discarded; old certificate verified (…)
+```
+
+### Investigation
+1. **Was the certificate actually installed?** Yes: STAGE's read-back passed, and `vendor-ops.sh get`
+   listed it. So this was not a hook/ticket problem.
+2. **What differed from the first, successful rotation?** In the first rotation the trust list held
+   the *bootstrap* certificate (subject `CN=svc_edt, O=EDT platform`, made by OpenSSL) plus our
+   new one (made by Go, a different subject). In the second it held **two Go-made certificates with
+   the identical subject**.
+3. **Reproduce outside keyrot** with the vendor's own OpenSSL, using two Go-generated
+   certificates with the same subject:
+   ```
+   == trust [a,b], verify a
+   a.crt: OK
+   == trust [a,b], verify b
+   O=EDT platform, CN=svc_edt
+   error 18 at 0 depth lookup: self-signed certificate
+   error b.crt: verification failed
+   ```
+   The first certificate with the subject always wins. The same experiment with OpenSSL-generated
+   certificates passes, and the difference is the key identifiers: `openssl req -x509` adds Subject
+   and Authority Key Identifiers, while Go's `x509.CreateCertificate` adds neither for a non-CA
+   self-signed certificate. With SKI only it still fails. With SKI **and** AKI it passes:
+   ```
+   == SKI+AKI, same subject, verify d:
+   d.crt: OK
+   c.crt: OK
+   ```
+
+### Root cause
+OpenSSL builds the chain for a self-signed certificate by looking up its issuer in the trust store
+by **subject name**, using the AKI (when present) to choose among candidates. Our certificates had
+identical subjects and no AKI, so the lookup returned the first match, a *different* certificate,
+and verification failed with "self-signed certificate", which the server reports as the TLS alert
+`unknown certificate authority`.
+
+### Resolution
+`tlsx.NewSelfSigned` now gives every certificate both:
+* **SKI = AKI** (SHA-256 of the public key, truncated to 160 bits), which is what OpenSSL uses to
+  pick the right anchor;
+* a **unique subject**: `OU=keyrot <issue time> <random>`, CN unchanged, for implementations that
+  ignore key identifiers.
+
+### Preventive actions
+* Unit tests: `TestSelfSignedSubjectsAreUnique`, `TestSelfSignedHasKeyIdentifiers`.
+* Integration test `TestFTPSRotateZeroDowntime` now rotates **twice in a row**, the exact
+  condition that triggered the bug.
+* The rollback drill is part of CI for FTPS too (`TestFTPSRollbackDrill`).
+
+### Lessons
+* "It worked the first time" is not coverage. Overlap bugs live in the *second* rotation, when two
+  of your own credentials coexist.
+* Read-back verification (the certificate is installed) and verification by real transfer (the
+  certificate actually works) catch different failures. This one passed the first and failed the
+  second.

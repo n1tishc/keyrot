@@ -31,7 +31,7 @@ lint: ## go vet + gofmt check
 
 # ---------------------------------------------------------------- lab
 .PHONY: lab-up
-lab-up: ## Start the 3 vendor SFTP containers and seed keys/known_hosts
+lab-up: ## Start the vendor containers (3 SFTP, 1 FTPS) and seed keys, certificates and pins
 	$(COMPOSE) up -d --build --wait
 	./lab/bootstrap.sh
 
@@ -50,7 +50,7 @@ lab-reset: ## Destroy lab volumes, client keys and keyrot state, then start fres
 	$(MAKE) lab-up
 
 .PHONY: lab-logs
-lab-logs: ## Tail sshd logs from all vendors
+lab-logs: ## Tail sshd/vsftpd logs from all vendors
 	$(COMPOSE) logs -f --tail=50
 
 # ---------------------------------------------------------------- demo
@@ -92,6 +92,19 @@ rotate-vendor-b-hostkey: ## Scenario: vendor-b regenerates its SSH *server* host
 	@until [ "$$(docker inspect -f '{{.State.Health.Status}}' keyrot-vendor-b)" = healthy ]; do sleep 1; done
 	@echo "vendor-b has NEW host keys. Fingerprints as the vendor would send them out of band:"
 	@docker exec keyrot-vendor-b sh -c 'for f in /config/ssh_host_keys/*.pub; do ssh-keygen -lf $$f; done'
+
+.PHONY: rotate-vendor-d-servercert
+rotate-vendor-d-servercert: ## Scenario: vendor-d replaces its FTPS server certificate (new key) - keyrot must fail closed
+	docker exec keyrot-vendor-d sh -c 'cd /var/lib/vendor/tls && openssl req -x509 -newkey ec \
+	  -pkeyopt ec_paramgen_curve:P-256 -nodes -days 397 -subj "/CN=ftps.delta-logistics.example/O=Delta Logistics" \
+	  -keyout server.key.new -out server.crt.new 2>/dev/null && chmod 600 server.key.new \
+	  && mv -f server.key.new server.key && mv -f server.crt.new server.crt'
+
+.PHONY: vendor-d-pin
+vendor-d-pin: ## Print vendor-d's FTPS server certificate pin, read out of band (docker exec)
+	@docker exec keyrot-vendor-d sh -c 'openssl x509 -in /var/lib/vendor/tls/server.crt -pubkey -noout \
+	  | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | openssl base64 -A' | tr -d '=' | awk '{print "SHA256:" $$0}'
+
 
 # ---------------------------------------------------------------- AWS Transfer Family (Slice 6)
 # COST WARNING: a Transfer Family server bills hourly while it exists. Always `make aws-down`.

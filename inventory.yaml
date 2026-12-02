@@ -1,10 +1,12 @@
-# keyrot inventory: every SFTP endpoint whose client key keyrot manages.
+# keyrot inventory: every vendor endpoint whose client credential keyrot manages.
 #
-# The "vendors" are the three containers in lab/docker-compose.yml.
+# The "vendors" are the containers in lab/docker-compose.yml: SFTP endpoints (client = SSH key)
+# and certificate endpoints (FTPS mutual TLS / AS2 signing; client = X.509 certificate).
 
 settings:
   keys_dir: lab/.keys                 # client private keys + <endpoint>.current pointers (gitignored)
   known_hosts: lab/.keys/known_hosts  # pinned vendor host keys (strict checking, always)
+  tls_pins: lab/.keys/tls_pins        # pinned vendor TLS certificate keys (FTPS), same rules
   state_dir: .keyrot                  # SQLite inventory, JSONL audit log, backups (gitignored)
 
 # Key policy - `keyrot audit` exits 2 on any error-severity violation (use it as a CI/cron gate).
@@ -13,6 +15,8 @@ policy:
   min_rsa_bits: 3072            # NIST SP 800-57: RSA-2048 is only ~112-bit security
   max_key_age_days: 90          # rotate client keys at least quarterly
   rotation_due_warning_days: 14 # ROTATION_DUE warning horizon
+  cert_validity_days: 365       # lifetime of client certificates keyrot issues (FTPS/AS2)
+  cert_expiry_warning_days: 30  # CERT_EXPIRING / SERVER_CERT_EXPIRING horizon
 
 # Endpoints. A key on an endpoint that is neither keyrot's current key for it nor listed under
 # extra_authorized_keys is reported as UNKNOWN_KEY, e.g.:
@@ -51,3 +55,15 @@ endpoints:
       start: "00:00"            # any day, any time - written out explicitly for the example
       end: "24:00"
       timezone: UTC
+
+  - name: vendor-d
+    protocol: ftps              # explicit FTPS; login = password + client certificate (mutual TLS)
+    host: localhost
+    port: 2124
+    account: svc_edt
+    vendor: Delta Logistics
+    contact: mft-support@delta-logistics.example
+    password_file: lab/.keys/vendor-d.password
+    # How keyrot reads/replaces the client certificates Delta trusts for us. In the lab a script
+    # plays Delta's ops team; in production this wraps their MFT admin API or a change ticket.
+    trust_exchange: [lab/vendor-ops.sh, vendor-d]

@@ -17,6 +17,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/n1tishc/keyrot/internal/awstransfer"
+	"github.com/n1tishc/keyrot/internal/certrot"
 	"github.com/n1tishc/keyrot/internal/eventlog"
 	"github.com/n1tishc/keyrot/internal/inventory"
 	"github.com/n1tishc/keyrot/internal/rotate"
@@ -182,6 +183,9 @@ func rotateMany(ctx context.Context, g *globalOpts, inv *inventory.Inventory, en
 
 func runRotation(ctx context.Context, g *globalOpts, inv *inventory.Inventory, e inventory.Endpoint,
 	lg *eventlog.Logger, o *rotateOpts, runID string, progress io.Writer) rotate.Result {
+	if e.IsCert() {
+		return runCertRotation(ctx, inv, e, lg, o, runID, progress)
+	}
 	dial := func(ctx context.Context, s ssh.Signer) (*sshx.Client, error) { return g.dialWith(ctx, inv, e, s) }
 	backups := filepath.Join(inv.StateDir(), "backups")
 	r := &rotate.Rotator{
@@ -207,6 +211,29 @@ func runRotation(ctx context.Context, g *globalOpts, inv *inventory.Inventory, e
 	return r.Run(ctx)
 }
 
+// runCertRotation rotates an FTPS/AS2 client certificate with the same state machine.
+func runCertRotation(ctx context.Context, inv *inventory.Inventory, e inventory.Endpoint,
+	lg *eventlog.Logger, o *rotateOpts, runID string, progress io.Writer) rotate.Result {
+	prober, err := certProber(inv, e)
+	if err != nil {
+		return rotate.Result{Endpoint: e.Name, Account: e.Account, RunID: runID, Status: rotate.StatusFailed,
+			FailedStep: rotate.StepPreflight, Error: err.Error(), Started: time.Now().UTC(), Steps: []rotate.StepRecord{}}
+	}
+	r := &certrot.Rotator{
+		Cfg: certrot.Config{Endpoint: e.Name, Account: e.Account, Credential: e.Protocol + "-client-cert", RunID: runID,
+			DryRun: o.dryRun, Grace: o.grace, FailAt: rotate.Step(o.failAt), BackupDir: filepath.Join(inv.StateDir(), "backups")},
+		Partner:  partnerFor(inv, e),
+		Prober:   prober,
+		Store:    certStore(inv, e),
+		Log:      lg,
+		Progress: progress,
+	}
+	if e.Protocol == inventory.ProtocolAS2 {
+		r.Cfg.Credential = "as2-signing-cert"
+	}
+	return r.Run(ctx)
+}
+
 func printRotationResult(w io.Writer, r rotate.Result) {
 	fmt.Fprintln(w)
 	switch r.Status {
@@ -227,7 +254,7 @@ func printRotationResult(w io.Writer, r rotate.Result) {
 		fmt.Fprintf(w, "\n  error: %s\n", r.Error)
 		switch {
 		case r.RolledBack:
-			fmt.Fprintln(w, "  rollback: OK - original authorized_keys and client key restored and verified")
+			fmt.Fprintln(w, "  rollback: OK - server-side trust (authorized_keys / partner trust list) and client credential restored and verified")
 		case r.RollbackError != "":
 			fmt.Fprintf(w, "  rollback: FAILED - %s\n  MANUAL ACTION REQUIRED (backup: %s)\n", r.RollbackError, r.BackupRef)
 		default:

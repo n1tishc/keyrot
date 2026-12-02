@@ -31,6 +31,9 @@ type scanResult struct {
 	Modes       []scannedMode `json:"modes,omitempty"`
 	Error       string        `json:"error,omitempty"`
 	ErrorKind   string        `json:"error_kind,omitempty"`
+	Protocol    string        `json:"protocol"`
+	// ServerCertNotAfter is when the vendor's TLS server certificate expires (ftps).
+	ServerCertNotAfter *time.Time `json:"server_cert_not_after,omitempty"`
 }
 
 type scannedKey struct {
@@ -41,6 +44,10 @@ type scannedKey struct {
 	Comment     string `json:"comment"`
 	InUse       bool   `json:"in_use"` // this is the key keyrot currently authenticates with
 	ParseError  string `json:"parse_error,omitempty"`
+	// Certificates only (Credential "x509"): validity period.
+	Credential string     `json:"credential,omitempty"`
+	NotBefore  *time.Time `json:"not_before,omitempty"`
+	NotAfter   *time.Time `json:"not_after,omitempty"`
 }
 
 type scannedMode struct {
@@ -147,7 +154,10 @@ func collect(ctx context.Context, g *globalOpts, inv *inventory.Inventory, endpo
 
 func scanEndpoint(ctx context.Context, g *globalOpts, inv *inventory.Inventory, e inventory.Endpoint) scanResult {
 	res := scanResult{Endpoint: e.Name, Addr: e.Addr(), Account: e.Account, Vendor: e.Vendor,
-		ScannedAt: time.Now().UTC(), Keys: []scannedKey{}}
+		ScannedAt: time.Now().UTC(), Keys: []scannedKey{}, Protocol: e.Protocol}
+	if e.IsCert() {
+		return scanCertEndpoint(ctx, inv, e, res)
+	}
 	fail := func(err error) scanResult {
 		res.Error = err.Error()
 		res.ErrorKind = sshx.ErrorKind(err)
@@ -239,18 +249,29 @@ func recordScans(ctx context.Context, store *inventory.Store, results []scanResu
 
 func printScan(w io.Writer, r scanResult) {
 	fmt.Fprintf(w, "%s  %s@%s", r.Endpoint, r.Account, r.Addr)
+	if r.Protocol != "" && r.Protocol != inventory.ProtocolSFTP {
+		fmt.Fprintf(w, " [%s]", r.Protocol)
+	}
 	if r.Vendor != "" {
 		fmt.Fprintf(w, "  (%s)", r.Vendor)
 	}
 	fmt.Fprintln(w)
 	if r.HostKey != "" {
-		fmt.Fprintf(w, "  host key (verified): %s\n", r.HostKey)
+		fmt.Fprintf(w, "  host key (verified): %s", r.HostKey)
+		if r.ServerCertNotAfter != nil {
+			fmt.Fprintf(w, ", server certificate expires %s", r.ServerCertNotAfter.Format(time.DateOnly))
+		}
+		fmt.Fprintln(w)
 	}
 	if r.Error != "" {
 		fmt.Fprintf(w, "  ERROR: %s\n", r.Error)
 		return
 	}
-	fmt.Fprintf(w, "  %d authorized key(s)   (* = key keyrot currently authenticates with)\n\n", len(r.Keys))
+	if r.Protocol == inventory.ProtocolFTPS || r.Protocol == inventory.ProtocolAS2 {
+		fmt.Fprintf(w, "  %d trusted certificate(s) in the partner's trust list   (* = certificate keyrot currently uses)\n\n", len(r.Keys))
+	} else {
+		fmt.Fprintf(w, "  %d authorized key(s)   (* = key keyrot currently authenticates with)\n\n", len(r.Keys))
+	}
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, "  \tLINE\tTYPE\tBITS\tFINGERPRINT\tCOMMENT")
 	for _, k := range r.Keys {

@@ -8,6 +8,7 @@ import (
 	"github.com/spf13/cobra"
 	"golang.org/x/crypto/ssh"
 
+	"github.com/n1tishc/keyrot/internal/inventory"
 	"github.com/n1tishc/keyrot/internal/sshx"
 )
 
@@ -46,9 +47,12 @@ func newTransferCmd(g *globalOpts) *cobra.Command {
 				if ctx.Err() != nil {
 					break
 				}
-				signer, _, err := sshx.LoadSigner(inv.CurrentKeyPath(e))
 				var fp string
-				if err == nil {
+				var err error
+				var signer ssh.Signer
+				if e.IsCert() {
+					fp, err = certTransfer(ctx, inv, e)
+				} else if signer, _, err = sshx.LoadSigner(inv.CurrentKeyPath(e)); err == nil {
 					fp = ssh.FingerprintSHA256(signer.PublicKey())
 					var c *sshx.Client
 					c, err = g.dialWith(context.WithoutCancel(ctx), inv, e, signer)
@@ -94,4 +98,19 @@ func newTransferCmd(g *globalOpts) *cobra.Command {
 	cmd.Flags().IntVar(&size, "size", 4096, "payload bytes per transfer")
 	_ = cmd.MarkFlagRequired("host")
 	return cmd
+}
+
+// certTransfer is one job attempt against an FTPS/AS2 endpoint: re-read <endpoint>.current,
+// then move a file (FTPS round trip, or a signed AS2 message with a verified MDN).
+func certTransfer(ctx context.Context, inv *inventory.Inventory, e inventory.Endpoint) (string, error) {
+	cred, err := certStore(inv, e).Current()
+	if err != nil {
+		return "", err
+	}
+	p, err := certProber(inv, e)
+	if err != nil {
+		return cred.Fingerprint(), err
+	}
+	_, err = p.VerifyTransfer(context.WithoutCancel(ctx), cred, "job")
+	return cred.Fingerprint(), err
 }

@@ -11,6 +11,9 @@
 #   vendor-c  ed25519  client key, created=<today-10d>  -> healthy
 #   vendor-b + vendor-c also carry a leftover "contractor" RSA-2048 key that is not in the
 #   inventory                                            -> unknown key + duplicate across vendors
+#   vendor-d  FTPS client certificate issued 345 days ago, expires in 20 days -> CERT_EXPIRING;
+#             the vendor's trust list also holds an expired "legacy-integration" certificate
+#                                                        -> unknown + expired certificate
 #
 # Trust: server host keys are read *out of band* via `docker exec` (the lab's equivalent of the
 # vendor sending you their fingerprints over a trusted channel) - NOT via ssh-keyscan, which would
@@ -43,6 +46,29 @@ die()  { printf '\033[1;31m[bootstrap] ERROR:\033[0m %s\n' "$*" >&2; exit 1; }
 # Portable "N days ago" in YYYY-MM-DD (BSD date on macOS, GNU date on Linux).
 days_ago() {
   date -u -v-"$1"d +%F 2>/dev/null || date -u -d "$1 days ago" +%F
+}
+
+# openssl_date <+N|-N> - midnight UTC N days from today, as YYYYMMDDHHMMSSZ.
+openssl_date() {
+  local n=${1#+}
+  if [[ $n == -* ]]; then
+    date -u -v"${n}"d +%Y%m%d000000Z 2>/dev/null || date -u -d "${n#-} days ago" +%Y%m%d000000Z
+  else
+    date -u -v+"${n}"d +%Y%m%d000000Z 2>/dev/null || date -u -d "$n days" +%Y%m%d000000Z
+  fi
+}
+
+# lab_cert <container> <out-dir> <CN> <not_before> <not_after> - self-signed ECDSA P-256 client
+# certificate made with the container's OpenSSL (it can backdate; macOS LibreSSL cannot).
+lab_cert() {
+  local c=$1 out=$2 cn=$3 nb=$4 na=$5
+  mkdir -p "$out"
+  docker exec "$c" sh -c "cd /tmp && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+      -subj '/CN=$cn/O=EDT platform' -not_before $nb -not_after $na -keyout k.pem -out c.pem 2>/dev/null \
+      && cat k.pem >&2 && cat c.pem && rm -f k.pem c.pem" 2>"$out/key.pem" >"$out/cert.pem"
+  chmod 600 "$out/key.pem"
+  chmod 644 "$out/cert.pem"
+  grep -q 'BEGIN PRIVATE KEY' "$out/key.pem" || die "could not create certificate in $c"
 }
 
 # gen_key <path> <type> <bits> <comment>  - create only if missing; private key 0600.
@@ -120,6 +146,35 @@ done
 mv -f "$KNOWN_HOSTS_TMP" "$KEYS_DIR/known_hosts"
 chmod 644 "$KEYS_DIR/known_hosts"
 trap - EXIT
+
+# ---------------------------------------------------------------------------------------------
+# vendor-d: FTPS with mutual TLS
+if [[ "$(docker inspect -f '{{.State.Health.Status}}' keyrot-vendor-d 2>/dev/null)" == healthy ]]; then
+  log "vendor-d: FTPS password, client certificate, vendor trust list and server pin"
+  pw="$KEYS_DIR/vendor-d.password"
+  [[ -s $pw ]] || { openssl rand -hex 16 > "$pw"; chmod 600 "$pw"; }
+  printf 'svc_edt:%s\n' "$(cat "$pw")" | docker exec -i keyrot-vendor-d chpasswd >/dev/null 2>&1
+
+  # Fresh dates every bootstrap: our certificate expires in 20 days (rotation due), and the
+  # vendor still trusts a long-expired certificate nobody remembers.
+  rm -rf "$KEYS_DIR/vendor-d"
+  lab_cert keyrot-vendor-d "$KEYS_DIR/vendor-d/initial" svc_edt "$(openssl_date -345)" "$(openssl_date +20)"
+  lab_cert keyrot-vendor-d "$KEYS_DIR/rogue/legacy-integration" legacy-integration "$(openssl_date -400)" "$(openssl_date -40)"
+  ln -sfn vendor-d/initial "$KEYS_DIR/vendor-d.current"
+
+  cat "$KEYS_DIR/vendor-d/initial/cert.pem" "$KEYS_DIR/rogue/legacy-integration/cert.pem" > "$KEYS_DIR/vendor-d.trust.seed"
+  "$LAB_DIR/vendor-ops.sh" vendor-d put "$KEYS_DIR/vendor-d.trust.seed"
+  rm -f "$KEYS_DIR/vendor-d.trust.seed"
+  docker exec keyrot-vendor-d sh -c 'rm -f /home/svc_edt/upload/.keyrot-* 2>/dev/null; true'
+
+  # Server certificate pin (SPKI SHA-256), collected out of band like the SSH host keys.
+  pin=$(docker exec keyrot-vendor-d sh -c 'openssl x509 -in /var/lib/vendor/tls/server.crt -pubkey -noout \
+        | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | openssl base64 -A' | tr -d '=')
+  echo "$LAB_HOST:2124 SHA256:$pin" > "$KEYS_DIR/tls_pins"
+  chmod 644 "$KEYS_DIR/tls_pins"
+else
+  log "vendor-d (FTPS) not running - skipped"
+fi
 
 log "done. known_hosts: $(wc -l < "$KEYS_DIR/known_hosts" | tr -d ' ') entries"
 log "try: ./bin/keyrot scan --host vendor-a"

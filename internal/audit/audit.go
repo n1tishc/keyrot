@@ -35,11 +35,14 @@ const (
 	UnparseableKey      Code = "UNPARSEABLE_KEY"      // garbage line in authorized_keys
 	InsecurePermissions Code = "INSECURE_PERMISSIONS" // ~/.ssh or authorized_keys group/world-writable
 	ScanFailed          Code = "SCAN_FAILED"          // endpoint could not be audited at all
+	CertExpired         Code = "CERT_EXPIRED"         // a trusted client certificate is past NotAfter
+	CertExpiring        Code = "CERT_EXPIRING"        // our client certificate expires within the warning horizon
+	ServerCertExpiring  Code = "SERVER_CERT_EXPIRING" // the vendor's TLS server certificate expires soon (or has)
 )
 
 // AllCodes lists codes in display order.
-var AllCodes = []Code{ScanFailed, InsecurePermissions, UnknownKey, WeakAlgorithm, WeakKeySize, KeyTooOld,
-	DuplicateKey, UnparseableKey, RotationDue}
+var AllCodes = []Code{ScanFailed, InsecurePermissions, UnknownKey, CertExpired, WeakAlgorithm, WeakKeySize, KeyTooOld,
+	DuplicateKey, UnparseableKey, CertExpiring, ServerCertExpiring, RotationDue}
 
 // AgeSource says where a key's creation date came from.
 type AgeSource string
@@ -47,6 +50,7 @@ type AgeSource string
 const (
 	AgeFromComment   AgeSource = "comment"    // created=YYYY-MM-DD tag
 	AgeFromFirstSeen AgeSource = "first_seen" // first time keyrot observed it (lower bound)
+	AgeFromCert      AgeSource = "not_before" // certificate validity start
 )
 
 // KeyObservation is one authorized key on one endpoint, as seen by a scan.
@@ -61,6 +65,9 @@ type KeyObservation struct {
 	Managed     bool   // the key keyrot currently authenticates with for this endpoint
 	ApprovedBy  string // non-empty if listed in extra_authorized_keys (owner)
 	ParseError  string
+	// Certificates (FTPS/AS2 trust lists): Type is "x509-<ALG>", NotAfter is set.
+	Cert     bool
+	NotAfter time.Time
 }
 
 // PathMode is the observed mode of a path StrictModes cares about.
@@ -77,6 +84,8 @@ type EndpointObservation struct {
 	Modes     []PathMode // home, ~/.ssh, ~/.ssh/authorized_keys (if the scan collected them)
 	ScanError string     // non-empty if the endpoint could not be scanned
 	ErrorKind string     // HOST_KEY_MISMATCH, AUTH_FAILED, UNREACHABLE, ...
+	// ServerCertNotAfter is the expiry of the vendor's TLS server certificate (ftps), if known.
+	ServerCertNotAfter time.Time
 }
 
 // Finding is a single policy violation or warning.
@@ -135,13 +144,32 @@ func Evaluate(p inventory.Policy, now time.Time, obs []EndpointObservation) []Fi
 			}
 		}
 
+		if !e.ServerCertNotAfter.IsZero() {
+			if left := daysUntil(e.ServerCertNotAfter, now); left <= p.CertExpiryWarningDays {
+				sev, what := SeverityWarning, fmt.Sprintf("expires in %d day(s) (%s)", left, e.ServerCertNotAfter.Format(time.DateOnly))
+				if left < 0 {
+					sev, what = SeverityError, fmt.Sprintf("EXPIRED on %s", e.ServerCertNotAfter.Format(time.DateOnly))
+				}
+				f(sev, ServerCertExpiring, "", "the vendor's TLS server certificate "+what,
+					"ask the vendor for the new certificate's key pin before they switch; pin it with keyrot hostkey accept")
+			}
+		}
+
 		for _, k := range e.Keys {
 			if k.ParseError != "" {
-				f(SeverityWarning, UnparseableKey, "", fmt.Sprintf("line %d: %s", k.Line, k.ParseError),
-					"remove or fix the malformed line in authorized_keys")
+				where := "authorized_keys"
+				if k.Cert {
+					where = "the partner's trust list"
+				}
+				f(SeverityWarning, UnparseableKey, "", fmt.Sprintf("entry %d: %s", k.Line, k.ParseError),
+					"remove or fix the malformed entry in "+where)
 				continue
 			}
 			label := keyLabel(k)
+			if k.Cert {
+				out = append(out, evaluateCert(p, now, e, k, label, where[k.Fingerprint])...)
+				continue
+			}
 
 			if !k.Managed && k.ApprovedBy == "" {
 				f(SeverityError, UnknownKey, k.Fingerprint,
@@ -195,6 +223,47 @@ func Evaluate(p inventory.Policy, now time.Time, obs []EndpointObservation) []Fi
 	return out
 }
 
+// evaluateCert applies the certificate rules. Age is governed by expiry rather than
+// max_key_age_days: a certificate's lifetime is fixed when it is issued.
+func evaluateCert(p inventory.Policy, now time.Time, e EndpointObservation, k KeyObservation, label string, eps []string) []Finding {
+	var out []Finding
+	f := func(sev Severity, code Code, detail, fix string) {
+		out = append(out, Finding{sev, code, e.Endpoint, e.Account, k.Fingerprint, detail, fix})
+	}
+	if !k.Managed && k.ApprovedBy == "" {
+		f(SeverityError, UnknownKey, fmt.Sprintf("%s is trusted for this account but is not keyrot's certificate and not in extra_authorized_keys", label),
+			"ask the vendor to remove it from the trust list, or document it under extra_authorized_keys")
+	}
+	alg := strings.TrimPrefix(k.Type, "x509-")
+	if alg == "RSA" && k.Bits < p.MinRSABits {
+		f(SeverityError, WeakKeySize, fmt.Sprintf("%s is below the policy minimum of RSA-%d", label, p.MinRSABits), "rotate to an ECDSA P-256 certificate")
+	} else if !strings.HasPrefix(alg, "ECDSA") && alg != "ED25519" && alg != "RSA" {
+		f(SeverityError, WeakAlgorithm, fmt.Sprintf("%s uses an unsupported key algorithm", label), "rotate to an ECDSA P-256 certificate")
+	}
+	switch left := daysUntil(k.NotAfter, now); {
+	case left < 0:
+		f(SeverityError, CertExpired, fmt.Sprintf("%s expired %d day(s) ago (%s)", label, -left, k.NotAfter.Format(time.DateOnly)),
+			map[bool]string{true: "rotate now: keyrot rotate --host " + e.Endpoint, false: "ask the vendor to remove the expired certificate"}[k.Managed])
+	case k.Managed && left <= p.CertExpiryWarningDays:
+		f(SeverityWarning, CertExpiring, fmt.Sprintf("%s expires in %d day(s); transfers stop working on %s", label, left, k.NotAfter.Format(time.DateOnly)),
+			"rotate inside the vendor's rotation window: keyrot rotate --host "+e.Endpoint)
+	}
+	if len(eps) > 1 {
+		others := slices.DeleteFunc(slices.Clone(eps), func(s string) bool { return s == e.Endpoint })
+		f(SeverityError, DuplicateKey, fmt.Sprintf("%s is also trusted on %s; one compromise exposes every partner that trusts it", label, strings.Join(others, ", ")),
+			"use a distinct certificate per partner")
+	}
+	return out
+}
+
+func daysUntil(t, now time.Time) int {
+	d := t.Sub(now).Hours() / 24
+	if d < 0 {
+		return int(d) - 1
+	}
+	return int(d)
+}
+
 // HasErrors reports whether any finding is error severity.
 func HasErrors(fs []Finding) bool {
 	return slices.ContainsFunc(fs, func(f Finding) bool { return f.Severity == SeverityError })
@@ -210,6 +279,9 @@ func CountByCode(fs []Finding) map[Code]int {
 }
 
 func keyLabel(k KeyObservation) string {
+	if k.Cert {
+		return fmt.Sprintf("certificate %s (%s)", k.Comment, strings.TrimPrefix(k.Type, "x509-"))
+	}
 	c := k.Comment
 	if c == "" {
 		c = "(no comment)"
@@ -238,6 +310,10 @@ func scanRemediation(kind string) string {
 		return "do NOT connect. Confirm the new host key fingerprint with the vendor out of band, then: keyrot hostkey accept"
 	case "HOST_KEY_UNKNOWN":
 		return "obtain the vendor's host key fingerprint out of band and add it to known_hosts"
+	case "SERVER_CERT_MISMATCH":
+		return "do NOT connect. Confirm the vendor's new TLS certificate key pin out of band, then: keyrot hostkey accept"
+	case "SERVER_CERT_UNKNOWN":
+		return "obtain the vendor's TLS certificate key pin out of band and pin it: keyrot hostkey accept"
 	case "AUTH_FAILED":
 		return "check sshd logs on the vendor side; common cause: StrictModes rejecting bad ~/.ssh permissions (see docs/RUNBOOK.md)"
 	case "UNREACHABLE":

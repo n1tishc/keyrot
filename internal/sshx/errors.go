@@ -30,7 +30,10 @@ func ErrorKind(err error) string {
 		return ""
 	}
 	var hk *HostKeyError
+	var kinded interface{ ErrorKind() string } // e.g. tlsx.ServerCertError
 	switch {
+	case errors.As(err, &kinded):
+		return kinded.ErrorKind()
 	case errors.As(err, &hk):
 		return string(hk.Kind)
 	case errors.Is(err, ErrAuthFailed):

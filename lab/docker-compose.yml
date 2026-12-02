@@ -1,8 +1,9 @@
-# keyrot lab: three external "vendor" SFTP endpoints.
+# keyrot lab: external "vendor" endpoints.
 #
-#   vendor-a  -> localhost:2221
-#   vendor-b  -> localhost:2222
-#   vendor-c  -> localhost:2223
+#   vendor-a  -> localhost:2221   SFTP
+#   vendor-b  -> localhost:2222   SFTP
+#   vendor-c  -> localhost:2223   SFTP
+#   vendor-d  -> localhost:2124   FTPS (explicit, mutual TLS; passive ports 21000-21009)
 #
 # Each runs sshd as the service account `svc_edt` (home: /config). /config lives in a *named
 # volume* (not a bind mount) so Linux ownership/mode semantics - which sshd's StrictModes depends
@@ -53,7 +54,23 @@ services:
     ports: ["2223:2222"]
     volumes: ["vendor-c-config:/config"]
 
+  vendor-d:
+    build: ./ftps
+    image: keyrot-lab-ftps:local
+    container_name: keyrot-vendor-d
+    hostname: vendor-d
+    ports: ["2124:21", "21000-21009:21000-21009"]
+    volumes: ["vendor-d-state:/var/lib/vendor"]
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 21"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+      start_period: 3s
+    restart: unless-stopped
+
 volumes:
+  vendor-d-state:
   vendor-a-config:
   vendor-b-config:
   vendor-c-config:

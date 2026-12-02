@@ -105,6 +105,9 @@ func observations(ctx context.Context, inv *inventory.Inventory, store *inventor
 	for _, r := range results {
 		e, _ := inv.Endpoint(r.Endpoint)
 		o := audit.EndpointObservation{Endpoint: r.Endpoint, Account: r.Account, ScanError: r.Error, ErrorKind: r.ErrorKind}
+		if r.ServerCertNotAfter != nil {
+			o.ServerCertNotAfter = *r.ServerCertNotAfter
+		}
 		approved := map[string]string{}
 		for _, x := range e.ExtraAuthorizedKeys {
 			approved[x.Fingerprint] = x.Owner
@@ -114,8 +117,13 @@ func observations(ctx context.Context, inv *inventory.Inventory, store *inventor
 		}
 		for _, k := range r.Keys {
 			ko := audit.KeyObservation{Line: k.Line, Fingerprint: k.Fingerprint, Type: k.Type, Bits: k.Bits,
-				Comment: k.Comment, Managed: k.InUse, ApprovedBy: approved[k.Fingerprint], ParseError: k.ParseError}
-			if k.ParseError == "" {
+				Comment: k.Comment, Managed: k.InUse, ApprovedBy: approved[k.Fingerprint], ParseError: k.ParseError,
+				Cert: k.Credential == "x509"}
+			if k.ParseError == "" && k.NotAfter != nil {
+				nkeys++
+				ko.Cert, ko.NotAfter = true, *k.NotAfter
+				ko.Created, ko.AgeSource = *k.NotBefore, audit.AgeFromCert
+			} else if k.ParseError == "" {
 				nkeys++
 				if t, ok := sshx.CreatedFromComment(k.Comment); ok {
 					ko.Created, ko.AgeSource = t, audit.AgeFromComment

@@ -12,9 +12,9 @@ step() { printf '\n\033[1;36m━━ %s\033[0m\n' "$*"; sleep "$PAUSE"; }
 run()  { printf '\033[2m$ %s\033[0m\n' "$*"; "$@"; }
 
 step "0/5  Reset the lab to its seeded (deliberately messy) state"
-./lab/bootstrap.sh >/dev/null && echo "lab reset: 3 vendors, mixed-quality keys, pinned host keys"
+./lab/bootstrap.sh >/dev/null && echo "lab reset: 3 SFTP + 1 FTPS vendor, mixed-quality keys and certificates, pinned host keys"
 
-step "1/5  Inventory: what keys are authorized on each vendor?"
+step "1/5  Inventory: what keys and certificates does each vendor trust?"
 run $KEYROT scan --all
 
 step "2/5  Audit against policy (exit 2 = violations)"

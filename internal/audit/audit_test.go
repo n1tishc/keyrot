@@ -134,3 +134,58 @@ func TestAgeDays(t *testing.T) {
 		t.Fatal("AgeDays wrong")
 	}
 }
+
+func cert(fp, alg string, bits int, managed bool, ageDays, leftDays int) KeyObservation {
+	return KeyObservation{Fingerprint: fp, Type: "x509-" + alg, Bits: bits, Comment: "CN=svc_edt", Cert: true, Managed: managed,
+		Created: daysAgo(ageDays), AgeSource: AgeFromCert, NotAfter: now.AddDate(0, 0, leftDays)}
+}
+
+func TestCertificateChecks(t *testing.T) {
+	p := policy
+	p.CertExpiryWarningDays = 30
+	for name, tc := range map[string]struct {
+		key  KeyObservation
+		want map[Code]int
+	}{
+		// Certificates are governed by expiry, not max_key_age_days: 300 days old is fine.
+		"healthy managed":       {cert("SHA256:a", "ECDSA-P256", 256, true, 300, 65), map[Code]int{}},
+		"managed expiring":      {cert("SHA256:a", "ECDSA-P256", 256, true, 345, 20), map[Code]int{CertExpiring: 1}},
+		"managed expired":       {cert("SHA256:a", "ECDSA-P256", 256, true, 400, -3), map[Code]int{CertExpired: 1}},
+		"unknown expired":       {cert("SHA256:x", "ECDSA-P256", 256, false, 400, -40), map[Code]int{UnknownKey: 1, CertExpired: 1}},
+		"unknown not expiring":  {cert("SHA256:x", "ECDSA-P256", 256, false, 10, 5), map[Code]int{UnknownKey: 1}},
+		"weak rsa":              {cert("SHA256:a", "RSA", 2048, true, 10, 300), map[Code]int{WeakKeySize: 1}},
+		"strong rsa":            {cert("SHA256:a", "RSA", 3072, true, 10, 300), map[Code]int{}},
+		"unsupported algorithm": {cert("SHA256:a", "DSA", 1024, true, 10, 300), map[Code]int{WeakAlgorithm: 1}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fs := Evaluate(p, now, []EndpointObservation{{Endpoint: "d", Account: "u", Keys: []KeyObservation{tc.key}}})
+			got := codes(fs, "")
+			if len(got) != len(tc.want) {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+			for c, n := range tc.want {
+				if got[c] != n {
+					t.Fatalf("got %v, want %v", got, tc.want)
+				}
+			}
+		})
+	}
+}
+
+func TestServerCertExpiry(t *testing.T) {
+	p := policy
+	p.CertExpiryWarningDays = 30
+	ok := cert("SHA256:a", "ECDSA-P256", 256, true, 10, 300)
+	for left, want := range map[int]Severity{200: "", 10: SeverityWarning, -1: SeverityError} {
+		fs := Evaluate(p, now, []EndpointObservation{{Endpoint: "d", Keys: []KeyObservation{ok}, ServerCertNotAfter: now.AddDate(0, 0, left)}})
+		var got Severity
+		for _, f := range fs {
+			if f.Code == ServerCertExpiring {
+				got = f.Severity
+			}
+		}
+		if got != want {
+			t.Errorf("server cert %d days left: severity %q, want %q", left, got, want)
+		}
+	}
+}

@@ -6,12 +6,16 @@ import (
 	"slices"
 	"strings"
 	"text/tabwriter"
+	"time"
 
 	"github.com/spf13/cobra"
 	"golang.org/x/crypto/ssh"
 
 	"github.com/n1tishc/keyrot/internal/eventlog"
+	"github.com/n1tishc/keyrot/internal/ftps"
+	"github.com/n1tishc/keyrot/internal/inventory"
 	"github.com/n1tishc/keyrot/internal/sshx"
+	"github.com/n1tishc/keyrot/internal/tlsx"
 )
 
 func newHostkeyCmd(g *globalOpts) *cobra.Command {
@@ -43,6 +47,9 @@ func newHostkeyShowCmd(g *globalOpts) *cobra.Command {
 			e, err := inv.Endpoint(host)
 			if err != nil {
 				return err
+			}
+			if e.IsCert() {
+				return showServerCert(cmd, inv, e)
 			}
 			pinned, err := sshx.PinnedHostKeys(inv.KnownHostsPath(), e.Addr())
 			if err != nil {
@@ -108,6 +115,9 @@ func newHostkeyAcceptCmd(g *globalOpts) *cobra.Command {
 			e, err := inv.Endpoint(host)
 			if err != nil {
 				return err
+			}
+			if e.IsCert() {
+				return acceptServerCert(cmd, inv, e, fingerprint, ticket)
 			}
 			lg, err := openEventLog(inv)
 			if err != nil {
@@ -176,4 +186,94 @@ func sameFingerprint(a, b string) bool {
 
 func hasType(keys []ssh.PublicKey, t string) bool {
 	return slices.ContainsFunc(keys, func(k ssh.PublicKey) bool { return k.Type() == t })
+}
+
+// ---- TLS (FTPS) server certificates: the same workflow, pinning the certificate's key (SPKI).
+
+func showServerCert(cmd *cobra.Command, inv *inventory.Inventory, e inventory.Endpoint) error {
+	if e.Protocol != inventory.ProtocolFTPS {
+		return fmt.Errorf("%s: AS2 partners are identified by the certificate that signs their MDNs (as2.mdn_cert), not a pin", e.Name)
+	}
+	pins, err := tlsx.LoadPins(inv.TLSPinsPath())
+	if err != nil {
+		return err
+	}
+	c, err := ftps.FetchServerCert(cmd.Context(), e.Addr(), e.Host)
+	if err != nil {
+		return fmt.Errorf("fetch server certificate from %s: %w", e.Addr(), err)
+	}
+	got := tlsx.SPKIFingerprint(c)
+	w := cmd.OutOrStdout()
+	fmt.Fprintf(w, "%s (%s)  vendor contact: %s\n\n", e.Name, e.Addr(), e.Contact)
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "SOURCE\tSUBJECT\tSPKI PIN\tEXPIRES\tSTATUS")
+	status := "matches pin"
+	if !slices.Contains(pins.For(e.Addr()), got) {
+		status = "NOT PINNED"
+		if len(pins.For(e.Addr())) > 0 {
+			status = "CHANGED (pin differs)"
+		}
+	}
+	fmt.Fprintf(tw, "server\t%s\t%s\t%s\t%s\n", c.Subject.CommonName, got, c.NotAfter.UTC().Format(time.DateOnly), status)
+	for _, p := range pins.For(e.Addr()) {
+		st := "presented"
+		if p != got {
+			st = "NOT presented by server"
+		}
+		fmt.Fprintf(tw, "tls_pins\t\t%s\t\t%s\n", p, st)
+	}
+	_ = tw.Flush()
+	if status != "matches pin" {
+		fmt.Fprintf(w, "\nServer certificate key not pinned. Do NOT accept until %s confirms the pin out of band.\n", e.Vendor)
+		return &exitError{code: 3, err: fmt.Errorf("")}
+	}
+	return nil
+}
+
+func acceptServerCert(cmd *cobra.Command, inv *inventory.Inventory, e inventory.Endpoint, fingerprint, ticket string) error {
+	if e.Protocol != inventory.ProtocolFTPS {
+		return fmt.Errorf("%s: AS2 partners are identified by their MDN signing certificate (as2.mdn_cert), not a pin", e.Name)
+	}
+	lg, err := openEventLog(inv)
+	if err != nil {
+		return err
+	}
+	defer lg.Close()
+	operator := "unknown"
+	if u, err := user.Current(); err == nil {
+		operator = u.Username
+	}
+	details := map[string]string{"operator": operator, "ticket": ticket, "pin_type": "tls-spki"}
+	c, err := ftps.FetchServerCert(cmd.Context(), e.Addr(), e.Host)
+	if err != nil {
+		return fmt.Errorf("fetch server certificate from %s: %w", e.Addr(), err)
+	}
+	got := tlsx.SPKIFingerprint(c)
+	if !sameFingerprint(got, fingerprint) {
+		details["presented"] = got
+		_ = lg.Log(eventlog.Event{Host: e.Name, Action: "HOST_KEY_ACCEPT_REFUSED", NewFingerprint: fingerprint,
+			Result: eventlog.ResultFailed, Error: "pin not presented by server", Details: details})
+		return fmt.Errorf("the server's certificate key is %s, not %s.\n"+
+			"Refusing: either the vendor gave a different pin or you are not talking to the vendor", got, fingerprint)
+	}
+	pins, err := tlsx.LoadPins(inv.TLSPinsPath())
+	if err != nil {
+		return err
+	}
+	previous := pins.For(e.Addr())
+	backup, err := tlsx.ReplacePins(inv.TLSPinsPath(), e.Addr(), []string{got})
+	if err != nil {
+		return err
+	}
+	details["previous_pins"] = strings.Join(previous, ", ")
+	details["pins_backup"] = backup
+	details["subject"] = c.Subject.CommonName
+	_ = lg.Log(eventlog.Event{Host: e.Name, Action: "HOST_KEY_ACCEPTED", OldFingerprint: strings.Join(previous, ","),
+		NewFingerprint: got, Result: eventlog.ResultOK, Details: details})
+	w := cmd.OutOrStdout()
+	fmt.Fprintf(w, "Pinned TLS certificate key %s (%q, expires %s) for %s (%s)\n", got, c.Subject.CommonName,
+		c.NotAfter.UTC().Format(time.DateOnly), e.Name, e.Addr())
+	fmt.Fprintf(w, "  replaced %d previous pin(s); backup: %s\n", len(previous), sshx.DisplayPath(backup))
+	fmt.Fprintf(w, "  audit: HOST_KEY_ACCEPTED by %s%s\n", operator, map[bool]string{true: " ticket " + ticket}[ticket != ""])
+	return nil
 }

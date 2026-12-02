@@ -28,23 +28,38 @@ type Inventory struct {
 type Settings struct {
 	KeysDir    string `yaml:"keys_dir"`    // client private keys + <endpoint>.current pointers
 	KnownHosts string `yaml:"known_hosts"` // pinned server host keys
+	TLSPins    string `yaml:"tls_pins"`    // pinned server certificate keys (FTPS, AS2)
 	StateDir   string `yaml:"state_dir"`   // SQLite DB, audit log, backups
 }
 
-// Endpoint is one vendor SFTP account that keyrot manages a key for.
+// Endpoint is one vendor account that keyrot manages a client credential for.
 type Endpoint struct {
-	Name    string `yaml:"name"`
-	Host    string `yaml:"host"`
-	Port    int    `yaml:"port"`
-	Account string `yaml:"account"`
-	Vendor  string `yaml:"vendor"`
-	Contact string `yaml:"contact"`
+	Name string `yaml:"name"`
+	// Protocol is how files move and therefore what the credential is:
+	//   "sftp" (default) - SSH client key in the vendor's authorized keys
+	//   "ftps"           - X.509 client certificate (mutual TLS) in the vendor's trust list
+	//   "as2"            - X.509 signing certificate in the trading partner's partnership
+	Protocol string `yaml:"protocol"`
+	Host     string `yaml:"host"`
+	Port     int    `yaml:"port"`
+	Account  string `yaml:"account"`
+	Vendor   string `yaml:"vendor"`
+	Contact  string `yaml:"contact"`
 
 	// Backend selects where this endpoint's authorized keys live:
 	//   "authorized_keys" (default) - ~/.ssh/authorized_keys edited over SFTP
 	//   "aws-transfer"              - AWS Transfer Family service-managed user (see AWSTransfer)
 	Backend     string       `yaml:"backend"`
 	AWSTransfer *AWSTransfer `yaml:"aws_transfer"`
+
+	// PasswordFile holds the FTPS login password (FTPS sends USER/PASS inside TLS as well as
+	// the client certificate). The file must be 0600.
+	PasswordFile string `yaml:"password_file"`
+	// TrustExchange is the command (argv) that reads/replaces the partner's trust list for our
+	// certificate: "<cmd> get" prints a PEM bundle, "<cmd> put FILE" replaces it (ftps, as2).
+	TrustExchange []string `yaml:"trust_exchange"`
+	// AS2 holds AS2 identities and the partner URL (protocol as2).
+	AS2 *AS2 `yaml:"as2"`
 
 	// RotationWindow restricts when keyrot may rotate this endpoint (empty = any time).
 	RotationWindow Window `yaml:"rotation_window"`
@@ -53,6 +68,25 @@ type Endpoint struct {
 	// by keyrot (e.g. the vendor's own monitoring key). Anything else that is not keyrot's current
 	// key for this endpoint is reported as UNKNOWN_KEY.
 	ExtraAuthorizedKeys []ExtraKey `yaml:"extra_authorized_keys"`
+}
+
+// Protocol names.
+const (
+	ProtocolSFTP = "sftp"
+	ProtocolFTPS = "ftps"
+	ProtocolAS2  = "as2"
+)
+
+// IsCert reports whether the endpoint's credential is an X.509 certificate (not an SSH key).
+func (e Endpoint) IsCert() bool { return e.Protocol == ProtocolFTPS || e.Protocol == ProtocolAS2 }
+
+// AS2 describes one AS2 trading partnership. Messages are POSTed to URL; host/port of the
+// endpoint are what the TLS pin is checked against when URL is https.
+type AS2 struct {
+	URL     string `yaml:"url"`      // partner's AS2 receive URL
+	From    string `yaml:"as2_from"` // our AS2-From identifier
+	To      string `yaml:"as2_to"`   // partner's AS2-To identifier
+	MDNCert string `yaml:"mdn_cert"` // partner's certificate (PEM) that signs MDNs
 }
 
 // Backend names.
@@ -85,6 +119,8 @@ type Policy struct {
 	MinRSABits             int      `yaml:"min_rsa_bits"`              // e.g. 3072
 	MaxKeyAgeDays          int      `yaml:"max_key_age_days"`          // rotate at least this often
 	RotationDueWarningDays int      `yaml:"rotation_due_warning_days"` // "due soon" horizon
+	CertValidityDays       int      `yaml:"cert_validity_days"`        // lifetime of certificates keyrot issues
+	CertExpiryWarningDays  int      `yaml:"cert_expiry_warning_days"`  // CERT_EXPIRING horizon (ours and the vendor's)
 }
 
 // DefaultPolicy is applied for any policy field the inventory leaves empty.
@@ -93,6 +129,8 @@ var DefaultPolicy = Policy{
 	MinRSABits:             3072,
 	MaxKeyAgeDays:          90,
 	RotationDueWarningDays: 14,
+	CertValidityDays:       365,
+	CertExpiryWarningDays:  30,
 }
 
 // Addr returns host:port suitable for net.Dial and known_hosts lookups.
@@ -140,6 +178,9 @@ func (inv *Inventory) applyDefaults() {
 	if inv.Settings.KnownHosts == "" {
 		inv.Settings.KnownHosts = filepath.Join(inv.Settings.KeysDir, "known_hosts")
 	}
+	if inv.Settings.TLSPins == "" {
+		inv.Settings.TLSPins = filepath.Join(inv.Settings.KeysDir, "tls_pins")
+	}
 	if inv.Settings.StateDir == "" {
 		inv.Settings.StateDir = ".keyrot"
 	}
@@ -155,9 +196,21 @@ func (inv *Inventory) applyDefaults() {
 	if inv.Policy.RotationDueWarningDays == 0 {
 		inv.Policy.RotationDueWarningDays = DefaultPolicy.RotationDueWarningDays
 	}
+	if inv.Policy.CertValidityDays == 0 {
+		inv.Policy.CertValidityDays = DefaultPolicy.CertValidityDays
+	}
+	if inv.Policy.CertExpiryWarningDays == 0 {
+		inv.Policy.CertExpiryWarningDays = DefaultPolicy.CertExpiryWarningDays
+	}
 	for i := range inv.Endpoints {
+		if inv.Endpoints[i].Protocol == "" {
+			inv.Endpoints[i].Protocol = ProtocolSFTP
+		}
 		if inv.Endpoints[i].Port == 0 {
-			inv.Endpoints[i].Port = 22
+			inv.Endpoints[i].Port = map[string]int{ProtocolFTPS: 21, ProtocolAS2: 443}[inv.Endpoints[i].Protocol]
+			if inv.Endpoints[i].Port == 0 {
+				inv.Endpoints[i].Port = 22
+			}
 		}
 		if inv.Endpoints[i].Backend == "" {
 			inv.Endpoints[i].Backend = BackendAuthorizedKeys
@@ -200,6 +253,25 @@ func (inv *Inventory) validate() error {
 		default:
 			errs = append(errs, fmt.Errorf("%s: unknown backend %q", where, e.Backend))
 		}
+		switch e.Protocol {
+		case ProtocolSFTP:
+		case ProtocolFTPS:
+			if e.PasswordFile == "" {
+				errs = append(errs, fmt.Errorf("%s: protocol ftps needs password_file", where))
+			}
+		case ProtocolAS2:
+			if e.AS2 == nil || e.AS2.URL == "" || e.AS2.From == "" || e.AS2.To == "" || e.AS2.MDNCert == "" {
+				errs = append(errs, fmt.Errorf("%s: protocol as2 needs as2.url, as2.as2_from, as2.as2_to and as2.mdn_cert", where))
+			}
+		default:
+			errs = append(errs, fmt.Errorf("%s: unknown protocol %q (sftp, ftps, as2)", where, e.Protocol))
+		}
+		if e.IsCert() && len(e.TrustExchange) == 0 {
+			errs = append(errs, fmt.Errorf("%s: protocol %s needs trust_exchange (command that reads/replaces the partner's trust list)", where, e.Protocol))
+		}
+		if e.IsCert() && e.Backend != BackendAuthorizedKeys {
+			errs = append(errs, fmt.Errorf("%s: backend %q only applies to sftp endpoints", where, e.Backend))
+		}
 		if err := e.RotationWindow.Validate(); err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", where, err))
 		}
@@ -230,6 +302,9 @@ func (inv *Inventory) KeysDir() string { return inv.Path(inv.Settings.KeysDir) }
 
 // KnownHostsPath returns the absolute known_hosts path.
 func (inv *Inventory) KnownHostsPath() string { return inv.Path(inv.Settings.KnownHosts) }
+
+// TLSPinsPath returns the absolute TLS pin file path.
+func (inv *Inventory) TLSPinsPath() string { return inv.Path(inv.Settings.TLSPins) }
 
 // StateDir returns the absolute state directory.
 func (inv *Inventory) StateDir() string { return inv.Path(inv.Settings.StateDir) }

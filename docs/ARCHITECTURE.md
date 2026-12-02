@@ -168,6 +168,58 @@ The scheduled AWS audit (EventBridge Scheduler → Lambda → CloudWatch → ala
 `internal/audit` unchanged. The Lambda feeds it Transfer Family keys, with age taken from the `created=`
 tag, else `DateImported`.
 
+## Certificate endpoints (FTPS mutual TLS)
+
+FTPS with client certificates has the same lifecycle as SFTP keys, with three structural
+differences, each handled explicitly:
+
+| | SFTP endpoint | FTPS endpoint (`protocol: ftps`) |
+|---|---|---|
+| Client credential | SSH key pair (ed25519) | X.509 certificate + key (ECDSA P-256, self-signed, `cert_validity_days`) |
+| Where the vendor trusts it | `~/.ssh/authorized_keys`, editable by our own account | vendor's server config (vsftpd `ca_certs_file`, an MFT product's user record), **not** ours to edit |
+| How keyrot changes that | SFTP control session, atomic rewrite | `trust_exchange` hook: `get` → PEM bundle, `put FILE` → replace; keyrot verifies by reading back |
+| Server identity | SSH host key in `known_hosts` | server certificate's SPKI SHA-256 in `tls_pins` (no CA trust) |
+| "Due" | `max_key_age_days` after `created=` | `NotAfter` (certificates expire; age policy would be redundant) |
+| Revocation evidence | sshd rejects the key at userauth | the server refuses the certificate in the TLS handshake (fresh connection) |
+
+The state machine (`internal/certrot`) uses the same steps, result type and audit events as SSH
+rotation, so `rotate --all`, the summary table, the report and the runbook cover both. The
+trust-list order is meaningful for some partners (AS2 uses the first certificate as primary and
+the next as fallback), so STAGE appends the new certificate and REVOKE moves it to the front.
+
+```mermaid
+sequenceDiagram
+  participant K as keyrot
+  participant H as trust_exchange hook
+  participant V as vendor FTPS server
+  K->>V: PREFLIGHT: login with OLD cert, baseline round trip
+  K->>H: get  (snapshot -> .keyrot/backups/…-trust-<run>.pem)
+  K->>K: GENERATE new cert (unique subject, SKI = AKI)
+  K->>H: put [old, …others, new]
+  K->>H: get  (must contain old AND new)
+  K->>V: VERIFY_NEW: login with NEW cert, PROT P round trip, SHA-256
+  K->>K: CUTOVER: <endpoint>.current -> new cert dir
+  K->>H: put [new, …others]   (REVOKE)
+  K->>H: get  (must contain new, must NOT contain old)
+  K->>V: VERIFY_REVOKED: OLD cert must get a TLS alert; NEW must transfer
+```
+
+Design notes, all learned against the real server:
+
+* **vsftpd must run per connection** (`listen=NO` under `tcpsvd`). Standalone vsftpd loads
+  `ca_certs_file` once at start-up, and SIGHUP doesn't reload it, so a trust change would need a
+  restart that drops in-flight transfers. Per connection, every login sees the current file.
+* **Never write an empty trust list.** vsftpd treats an empty `ca_certs_file` as a fatal TLS error
+  for *every* account (`500 OOPS: SSL: could not load verify file`). The engine and the lab hook
+  both refuse, and the engine never computes one (REVOKE always contains the new certificate).
+* **Certificates need key identifiers or distinct subjects.** OpenSSL finds a self-signed trust
+  anchor by subject name. Two of our certificates with the same subject and no
+  Authority Key Identifier made the server reject the new one. See the
+  [RCA](RUNBOOK.md#rca-ftps-new-certificate-rejected-during-overlap).
+* **TLS session reuse.** vsftpd's `require_ssl_reuse=YES` (data connection must resume the
+  control connection's TLS session) is kept on. Go's session cache is keyed by `ServerName`, so
+  the client sets it explicitly for both connections.
+
 ## Threat model (brief)
 
 | Threat | Mitigation in keyrot |
@@ -176,7 +228,9 @@ tag, else `DateImported`.
 | **Weak algorithms / sizes** | allowed-types list and `min_rsa_bits`; rotation always produces ed25519 |
 | **Unknown keys** (departed contractor, vendor-side "temporary" access) | every authorized key must be keyrot's current key or documented in `extra_authorized_keys`; otherwise `UNKNOWN_KEY` |
 | **Key reuse across vendors** (one theft = every vendor) | `DUPLICATE_KEY`; rotation generates a distinct key per endpoint |
-| **Host key spoofing / MITM** | strict `known_hosts`, pinned algorithms, fail closed with `HOST_KEY_MISMATCH`, explicit audited acceptance only after out-of-band confirmation |
+| **Host key spoofing / MITM** | strict `known_hosts`, pinned algorithms, fail closed with `HOST_KEY_MISMATCH`, explicit audited acceptance only after out-of-band confirmation. FTPS: SPKI pins, `SERVER_CERT_MISMATCH`, same acceptance flow |
+| **Certificate expiry outage** (the classic FTPS/AS2 incident) | `CERT_EXPIRING` for our certificates and `SERVER_CERT_EXPIRING` for the vendor's, `cert_expiry_warning_days` ahead; expired certificates are errors |
+| **Partner trust list drifts** (old certs never removed) | scan reads the vendor's trust list through the hook: `UNKNOWN_KEY`, `CERT_EXPIRED` for leftovers |
 | **Botched rotation causing an outage** | overlap period, verify-by-transfer, baseline check, automatic rollback, drills |
 | **Private key exposure** | keys never leave the client; `0600` enforced on load; `lab/.keys/` gitignored; CI fails if key material appears in git history |
 
@@ -185,12 +239,16 @@ tag, else `DateImported`.
 * `authorized_keys` edits are read-modify-write. A vendor editing the file at the same instant could
   lose an edit (keyrot re-reads and verifies after each write, which detects but doesn't prevent it).
 * Hashed `known_hosts` entries are not parsed for algorithm pinning (lab uses plain entries).
+* The FTPS `trust_exchange` hook in the lab edits the vendor container directly (`docker exec`),
+  standing in for a vendor API or change ticket. keyrot never trusts the hook's exit code alone and
+  always reads the list back. A hook backed by a human-completed ticket would need a polling `get`
+  with a timeout, which isn't implemented.
 * Private keys are stored unencrypted on disk (as most unattended SFTP clients do). Production
   would use an HSM/KMS-backed agent or a secrets manager.
 
 ## Context: SFTP vs FTPS vs AS2 vs Connect:Direct
 
-keyrot manages SFTP because that's where SSH keys live, but EDT platforms usually speak all four.
+keyrot manages SFTP keys and FTPS client certificates. EDT platforms usually speak all four.
 
 | | SFTP | FTPS | AS2 | Connect:Direct |
 |---|---|---|---|---|

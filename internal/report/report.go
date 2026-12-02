@@ -79,6 +79,7 @@ type EndpointRow struct {
 	Errors, Warnings      int
 	LastRotation          string
 	ScanError             string
+	dueHorizon            int
 }
 
 // RotationRow is one finished rotation run.
@@ -137,7 +138,7 @@ func Build(p inventory.Policy, inv *inventory.Inventory, obs []audit.EndpointObs
 			if e.Result == eventlog.ResultOK {
 				d.Rollbacks++
 			}
-		case "HOST_KEY_MISMATCH", "HOST_KEY_UNKNOWN":
+		case "HOST_KEY_MISMATCH", "HOST_KEY_UNKNOWN", "SERVER_CERT_MISMATCH", "SERVER_CERT_UNKNOWN":
 			d.HostKeyIncidents++
 		}
 	}
@@ -213,11 +214,15 @@ func Build(p inventory.Policy, inv *inventory.Inventory, obs []audit.EndpointObs
 				d.ManagedKeys++
 				row.KeyType, row.KeyBits, row.KeyFingerprint = k.Type, k.Bits, k.Fingerprint
 				row.KeyAgeDays, row.AgeSource = age, string(k.AgeSource)
-				row.DaysUntilDue = p.MaxKeyAgeDays - age
+				row.DaysUntilDue, row.dueHorizon = p.MaxKeyAgeDays-age, p.RotationDueWarningDays
+				if k.Cert { // certificates are due when they expire, not at max_key_age_days
+					row.DaysUntilDue, row.dueHorizon = int(k.NotAfter.Sub(now).Hours()/24), p.CertExpiryWarningDays
+					row.AgeSource = "certificate expiry"
+				}
 				switch {
-				case age > p.MaxKeyAgeDays:
+				case row.DaysUntilDue < 0:
 					d.Overdue++
-				case row.DaysUntilDue <= p.RotationDueWarningDays:
+				case row.DaysUntilDue <= row.dueHorizon:
 					d.DueSoon++
 				}
 			}
@@ -227,7 +232,7 @@ func Build(p inventory.Policy, inv *inventory.Inventory, obs []audit.EndpointObs
 			row.Status, row.StatusClass = "OVERDUE", "bad"
 		case row.Errors > 0:
 			row.Status, row.StatusClass = "VIOLATIONS", "bad"
-		case row.KeyFingerprint != "" && row.DaysUntilDue <= p.RotationDueWarningDays:
+		case row.KeyFingerprint != "" && row.DaysUntilDue <= row.dueHorizon:
 			row.Status, row.StatusClass = "DUE", "warn"
 		default:
 			row.Status, row.StatusClass = "OK", "ok"
