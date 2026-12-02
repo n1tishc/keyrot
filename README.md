@@ -37,7 +37,8 @@ make demo      # scan -> audit -> rotate-all (while a transfer job runs) -> audi
   grace → revoke → prove the old key is *rejected*. Automatic, verified rollback on any failure, and
   `--drill-fail-at` rehearses rollback against a live server.
 * **Fleet rotation**: `--all --concurrency N`, per-vendor rotation windows, per-endpoint failure
-  isolation, summary table. Includes an **Ansible** playbook doing the same with `--check` support.
+  isolation, summary table. Includes an **Ansible** playbook doing the same, with `--check` support
+  and a rollback drill (`make ansible-drill`).
 * **Host key change detection**: fails closed on `HOST_KEY_MISMATCH`. Explicit, audited
   `hostkey accept` only after out-of-band confirmation.
 * **FTPS client certificates (mutual TLS)**: the same inventory, audit (`CERT_EXPIRING`,
@@ -58,7 +59,9 @@ make demo      # scan -> audit -> rotate-all (while a transfer job runs) -> audi
 * **KPI report**: one static HTML page with key age buckets, keys due, violations by type, rotation
   success rate, mean rotation time and last rotation per vendor.
 * **Docs**: [ARCHITECTURE](docs/ARCHITECTURE.md) (state machine, overlap, rollback, threat model) and
-  [RUNBOOK](docs/RUNBOOK.md) (procedure, vendor checklist, troubleshooting, a real RCA).
+  [RUNBOOK](docs/RUNBOOK.md) (procedure, weekly rotation programme, vendor checklist, troubleshooting,
+  and three RCAs from real failures: StrictModes, an FTPS certificate rejected during overlap, and
+  a rollback that opened an authentication gap).
 
 ## Architecture
 
@@ -156,14 +159,21 @@ SUCCESS  vendor-a rotated in 2.178s
 transfers: 128 ok, 0 failed | SHA256:JMqUMdQpzTR1×23 | SHA256:5yi+uWpP77yu×105
 ```
 
-Any failure after PREFLIGHT rolls back automatically (restore `authorized_keys` byte-for-byte, repoint
-the client, discard the new key, re-verify the old key). Rehearse it against a live server:
+Any failure after PREFLIGHT rolls back automatically, and rollback keeps an overlap of its own. If
+jobs already cut over, the old key is re-authorized *alongside* the new one, the client is
+repointed, and only then is `authorized_keys` restored byte-for-byte. Then the new key is
+discarded and the old key re-verified. Rehearse it against a live server, ideally with a transfer
+job running (the integration tests require 0 failed transfers during the drill):
 
 ```bash
-./bin/keyrot rotate --host vendor-b --drill-fail-at VERIFY_REVOKED
+./bin/keyrot rotate --host vendor-b --force --drill-fail-at VERIFY_REVOKED
 #  VERIFY_REVOKED  FAIL  injected failure (rollback drill) after VERIFY_REVOKED completed
-#  ROLLBACK        ok    authorized_keys restored; client key pointer restored; new key discarded; old key verified (auth + transfer)
+#  ROLLBACK        ok    old key re-authorized alongside the new one; client key pointer restored; authorized_keys restored; new key discarded; old key verified (auth + transfer)
 ```
+
+The bridging step exists because restoring first and repointing second left jobs on a revoked key.
+That was invisible over SFTP but cost 14 failed transfers over SSM
+([RCA](docs/RUNBOOK.md#rca-rollback-opened-an-authentication-gap)).
 
 ### Fleet rotation, rotation windows and failure isolation
 
@@ -371,8 +381,9 @@ would otherwise resurrect revoked keys.
 | vendor-b | `localhost:2222` | RSA-4096 (80 days)| due for rotation soon + leftover contractor key |
 | vendor-c | `localhost:2223` | ed25519 (10 days) | same leftover contractor key (duplicate)      |
 | vendor-d | `localhost:2124` (FTPS) | ECDSA P-256 cert, expires in 20 days | vendor still trusts an expired, unknown "legacy-integration" cert |
+| internal-gw | `localhost:2225` (only after `make ssm-up`) | ed25519 (100 days) | past max age; our own server, managed through AWS SSM |
 
-* Each vendor is `linuxserver/openssh-server` running sshd as the service account `svc_edt`, with
+* Each SFTP vendor is `linuxserver/openssh-server` running sshd as the service account `svc_edt`, with
   `LogLevel VERBOSE` so sshd logs the fingerprint of every key it accepts or refuses.
 * Vendor host keys are collected **out of band** (`docker exec`), not with `ssh-keyscan`, and pinned
   in `lab/.keys/known_hosts`. keyrot never connects to a server whose host key it cannot verify.
@@ -394,6 +405,7 @@ would otherwise resurrect revoked keys.
 | `make test-integration` | integration tests against the running lab (zero-downtime + rollback drill) |
 | `make rotate-all`   | `keyrot rotate --all --concurrency 2`                                |
 | `make ansible-check` / `ansible-rotate` | Ansible rotation (dry run / real)                |
+| `make ansible-drill` | Ansible rollback drill on vendor-a (must fail and roll back cleanly) |
 | `make break-vendor-c` / `fix-vendor-c` | inject / repair the StrictModes fault on vendor-c  |
 | `make rotate-vendor-b-hostkey` | vendor-b regenerates its server host keys                  |
 | `make ssm-up` / `ssm-down` | register / deregister the SSM-managed `internal-gw` (needs AWS credentials) |
