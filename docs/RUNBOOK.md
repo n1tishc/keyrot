@@ -77,6 +77,38 @@ the old key has really been revoked.
 
 ---
 
+## Running the rotation programme (weekly)
+
+Rotation at fleet scale is mostly coordination: every vendor has a change calendar, a notice
+period and a contact. `keyrot program` turns the inventory into that schedule.
+
+```bash
+keyrot program --notices notices/ --ics rotations.ics --from "EDT platform team <edt-platform@example.com>"
+```
+```
+STATUS      ENDPOINT  VENDOR           CREDENTIAL          DUE        PLANNED (UTC)    NOTIFY BY  NOTICE
+OVERDUE     vendor-a  Acme Freight     ssh key             Wed 08-30  Wed 12-09 18:00  Wed 12-02  7d
+AT_RISK     vendor-b  Borealis Bank    ssh key             Sat 12-12  Sat 12-19 08:00  Sat 12-05  14d
+NOTIFY_NOW  vendor-d  Delta Logistics  client certificate  Tue 12-22  Wed 12-09 18:00  Wed 12-02  7d
+OK          vendor-c  Cobalt Health    ssh key             Sat 02-20  Sat 02-06 00:00  Sat 01-30  7d
+```
+
+Every Monday:
+1. **OVERDUE**: past due *today*. Agree an emergency change with the vendor and run
+   `keyrot rotate --host <name> --force` with the change reference. Record why it lapsed.
+2. **AT_RISK**: the first window that respects the vendor's notice period falls after the due
+   date. Ask the vendor for an earlier window or a shorter notice *now*, while there is still time.
+   In the lab, Borealis Bank needs 14 days' notice and only allows weekend nights.
+3. **NOTIFY_NOW**: send the drafted notice from `notices/<endpoint>.txt` (it holds fingerprints
+   only, never key material). The draft is recorded as `PROGRAM_NOTICE_DRAFTED` in the audit log.
+4. Import `rotations.ics` into the team calendar. Every rotation has a reminder at its notify-by time.
+5. **UNREACHABLE**: fix the scan first (see Troubleshooting). An endpoint that can't be scanned
+   can't be scheduled.
+
+`notice_days` per endpoint overrides `policy.vendor_notice_days`. The plan targets the first
+window inside the warning horizon (`rotation_due_warning_days` for keys, `cert_expiry_warning_days`
+for certificates) that the notice period allows.
+
 ## Vendor coordination checklist
 
 Most vendors don't let us edit `authorized_keys` ourselves. They want the new public key emailed or

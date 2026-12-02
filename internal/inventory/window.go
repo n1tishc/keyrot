@@ -140,3 +140,44 @@ func parseClock(s string) (int, error) {
 	}
 	return t.Hour()*60 + t.Minute(), nil
 }
+
+// NextOpening returns the first moment at or after t when the window is open, and when that
+// opening closes. For "any time" windows it returns t and a zero end.
+func (w Window) NextOpening(t time.Time) (start, end time.Time, err error) {
+	if w.IsZero() {
+		return t, time.Time{}, nil
+	}
+	loc, err := w.location()
+	if err != nil {
+		return time.Time{}, time.Time{}, err
+	}
+	startMin, endMin := 0, 24*60
+	if w.Start != "" {
+		startMin, _ = parseClock(w.Start)
+	}
+	if w.End != "" && w.End != "24:00" {
+		endMin, _ = parseClock(w.End)
+	}
+	length := time.Duration(endMin-startMin) * time.Minute
+	if endMin <= startMin { // crosses midnight
+		length = time.Duration(24*60-startMin+endMin) * time.Minute
+	}
+	local := t.In(loc)
+	// Start one day back: an overnight window that opened yesterday may still be open.
+	for d := -1; d <= 8; d++ {
+		day := time.Date(local.Year(), local.Month(), local.Day()+d, 0, 0, 0, 0, loc)
+		if !w.dayAllowed(day.Weekday()) {
+			continue
+		}
+		open := day.Add(time.Duration(startMin) * time.Minute)
+		close := open.Add(length)
+		if !close.After(t) {
+			continue
+		}
+		if open.Before(t) {
+			open = t
+		}
+		return open, close, nil
+	}
+	return time.Time{}, time.Time{}, fmt.Errorf("rotation_window %s never opens", w)
+}

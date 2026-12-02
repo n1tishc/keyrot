@@ -17,6 +17,7 @@ policy:
   rotation_due_warning_days: 14 # ROTATION_DUE warning horizon
   cert_validity_days: 365       # lifetime of client certificates keyrot issues (FTPS/AS2)
   cert_expiry_warning_days: 30  # CERT_EXPIRING / SERVER_CERT_EXPIRING horizon
+  vendor_notice_days: 7         # vendors hear about a rotation this far ahead (keyrot program)
 
 # Endpoints. A key on an endpoint that is neither keyrot's current key for it nor listed under
 # extra_authorized_keys is reported as UNKNOWN_KEY, e.g.:
@@ -39,6 +40,7 @@ endpoints:
     account: svc_edt
     vendor: Borealis Bank
     contact: sftp-support@borealis-bank.example
+    notice_days: 14             # the bank's change calendar needs two weeks
     rotation_window:            # bank change freeze: weekend nights only (keyrot skips otherwise; --force overrides)
       days: [Sat, Sun]
       start: "02:00"

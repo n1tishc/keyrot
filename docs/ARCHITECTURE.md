@@ -279,6 +279,23 @@ keyrot manages SFTP keys and FTPS client certificates. EDT platforms usually spe
 | Stands out for | simple, firewall-friendly, ubiquitous | legacy FTP compatibility | **signed receipts (MDNs)** give non-repudiation; standard in retail/supply-chain EDI | checkpoint/restart, mainframe and banking batch |
 | Server identity | SSH host key (`known_hosts`) | server TLS certificate (CA chain) | partner certificate | partner node config / certificate |
 
+### Connect:Direct and the mainframe (documented, not built)
+
+Both need licensed software: IBM Sterling Connect:Direct and z/OS have no free edition that can
+run in a lab. What carries over from keyrot, and what is different:
+
+| | Connect:Direct (Secure+) | Mainframe (z/OS) SFTP / FTPS |
+|---|---|---|
+| Credential | Secure+ TLS key certificate per node, plus trusted root/partner certificates, set **per remote node** in the Secure+ parameters file | SSH: `authorized_keys` in the user's z/OS UNIX (USS) home. FTPS: certificates and private keys in a **RACF key ring** (`RACDCERT`) |
+| Who changes trust | each side's C:D administrator, via the Secure+ CLI/admin tool (`spcli.sh`) for that node record | the z/OS security administrator (RACF); application teams usually can't |
+| Overlap | add the partner's new certificate to the trusted store before they switch keys; the node record names **one** key certificate at a time, so the switch is a scheduled cutover (often at a quiet batch time) | SSH: same as keyrot's SFTP overlap. RACF: connect the new certificate to the key ring as a non-default label, switch `DEFAULT`, then remove the old one |
+| Verify | `submit` a test process (`COPY`) and check the statistics record (`select statistics`) for completion code 0 | a real test transfer; for RACF, `RACDCERT LISTRING` shows the ring contents |
+| Typical outage cause | expired Secure+ certificate, or a partner's root not trusted after they renew | expired certificate in a key ring; `authorized_keys` encoded in EBCDIC instead of ASCII in USS |
+| How keyrot would plug in | a `trust_exchange` hook wrapping `spcli.sh` for the partner's node record, and a prober that submits a test process | the SFTP path works as-is for USS `authorized_keys`; RACF changes would be a hook that raises a change for the security team |
+
+`keyrot program` already covers the coordination side for these: due dates, change windows,
+notice periods and drafted notices don't depend on the protocol.
+
 The lifecycle problems keyrot solves (inventory, expiry/age policy, overlap-then-revoke rotation,
 verification by real transfer) carry over directly to certificate-based protocols. There the
 "overlap" is a partner trusting both the old and new certificate during a cutover window.

@@ -37,7 +37,7 @@ Host keys are always verified against known_hosts; keyrot fails closed on any mi
 	root.PersistentFlags().BoolVar(&g.insecureLab, "insecure-lab", false,
 		"DANGEROUS: skip server host key verification (lab debugging only)")
 
-	root.AddCommand(newScanCmd(g), newAuditCmd(g), newRotateCmd(g), newTransferCmd(g), newHostkeyCmd(g), newReportCmd(g))
+	root.AddCommand(newScanCmd(g), newAuditCmd(g), newRotateCmd(g), newTransferCmd(g), newHostkeyCmd(g), newReportCmd(g), newProgramCmd(g))
 	return root
 }
 

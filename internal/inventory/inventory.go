@@ -66,6 +66,8 @@ type Endpoint struct {
 
 	// RotationWindow restricts when keyrot may rotate this endpoint (empty = any time).
 	RotationWindow Window `yaml:"rotation_window"`
+	// NoticeDays overrides policy.vendor_notice_days for this vendor (e.g. banks: 14).
+	NoticeDays int `yaml:"notice_days"`
 
 	// ExtraAuthorizedKeys are keys that are legitimately present on the endpoint but not managed
 	// by keyrot (e.g. the vendor's own monitoring key). Anything else that is not keyrot's current
@@ -134,6 +136,7 @@ type Policy struct {
 	RotationDueWarningDays int      `yaml:"rotation_due_warning_days"` // "due soon" horizon
 	CertValidityDays       int      `yaml:"cert_validity_days"`        // lifetime of certificates keyrot issues
 	CertExpiryWarningDays  int      `yaml:"cert_expiry_warning_days"`  // CERT_EXPIRING horizon (ours and the vendor's)
+	VendorNoticeDays       int      `yaml:"vendor_notice_days"`        // how far ahead vendors are told about a rotation
 }
 
 // DefaultPolicy is applied for any policy field the inventory leaves empty.
@@ -144,6 +147,7 @@ var DefaultPolicy = Policy{
 	RotationDueWarningDays: 14,
 	CertValidityDays:       365,
 	CertExpiryWarningDays:  30,
+	VendorNoticeDays:       7,
 }
 
 // Addr returns host:port suitable for net.Dial and known_hosts lookups.
@@ -211,6 +215,9 @@ func (inv *Inventory) applyDefaults() {
 	}
 	if inv.Policy.CertValidityDays == 0 {
 		inv.Policy.CertValidityDays = DefaultPolicy.CertValidityDays
+	}
+	if inv.Policy.VendorNoticeDays == 0 {
+		inv.Policy.VendorNoticeDays = DefaultPolicy.VendorNoticeDays
 	}
 	if inv.Policy.CertExpiryWarningDays == 0 {
 		inv.Policy.CertExpiryWarningDays = DefaultPolicy.CertExpiryWarningDays

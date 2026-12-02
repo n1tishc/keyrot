@@ -51,6 +51,9 @@ make demo      # scan -> audit -> rotate-all (while a transfer job runs) -> audi
 * **Rollback keeps the overlap too**: if clients already cut over, rollback re-authorizes the old
   credential alongside the new one *before* moving clients back. A live SSM drill showed why
   ([RCA](docs/RUNBOOK.md#rca-rollback-opened-an-authentication-gap)).
+* **Vendor rotation programme**: `keyrot program` plans every rotation around each vendor's change
+  window and notice period (OVERDUE / AT_RISK / NOTIFY_NOW / SCHEDULED). It drafts the vendor
+  notice emails and exports an iCalendar file with notify-by reminders.
 * **Audit trail**: every state-changing step is appended to a JSONL log (fsync per event).
 * **KPI report**: one static HTML page with key age buckets, keys due, violations by type, rotation
   success rate, mean rotation time and last rotation per vendor.
@@ -246,6 +249,29 @@ transfers: 68 ok, 0 failed | SHA256:X92f+TDj2of7×7 | SHA256:UTvFBxWW1EPJ×61
   run per connection, an empty trust file takes the whole server down, and
   [two certificates with the same subject broke the overlap](docs/RUNBOOK.md#rca-ftps-new-certificate-rejected-during-overlap).
 
+## Vendor rotation programme
+
+```bash
+./bin/keyrot program --notices notices/ --ics rotations.ics
+```
+```
+STATUS      ENDPOINT  VENDOR           CREDENTIAL          DUE        PLANNED (UTC)    NOTIFY BY  NOTICE
+OVERDUE     vendor-a  Acme Freight     ssh key             Wed 08-30  Wed 12-09 18:00  Wed 12-02  7d
+AT_RISK     vendor-b  Borealis Bank    ssh key             Sat 12-12  Sat 12-19 08:00  Sat 12-05  14d
+NOTIFY_NOW  vendor-d  Delta Logistics  client certificate  Tue 12-22  Wed 12-09 18:00  Wed 12-02  7d
+OK          vendor-c  Cobalt Health    ssh key             Sat 02-20  Sat 02-06 00:00  Sat 01-30  7d
+
+AT_RISK vendor-b: the first window after 14 days' notice (2026-12-19) is after the due date (2026-12-12): ask the vendor for an earlier window or shorter notice
+```
+
+For each credential, the planned date is the first slot in the vendor's `rotation_window` that is
+inside the warning horizon before the due date **and** gives the vendor its `notice_days`. AT_RISK
+means no such slot exists, which is worth knowing weeks ahead rather than on the due date.
+`--notices` drafts one email per vendor that needs telling (fingerprints only) and records it in the
+audit log. `--ics` exports the schedule with a reminder at each notify-by time. Exit code 2 when
+anything is OVERDUE, AT_RISK or UNREACHABLE. The weekly routine is in the
+[runbook](docs/RUNBOOK.md#running-the-rotation-programme-weekly).
+
 ## KPI report
 
 ```bash
@@ -409,3 +435,4 @@ would otherwise resurrect revoked keys.
 - [x] Slice 6 – AWS Transfer Family backend + scheduled audit Lambda (written and validated in CI; not applied)
 - [x] Slice 7 – FTPS client certificate rotation (mutual TLS), server certificate pinning
 - [x] Slice 8 – AWS Systems Manager backend (run live against a hybrid node, then torn down); rollback keeps the overlap
+- [x] Slice 9 – vendor rotation programme (`keyrot program`); Connect:Direct and mainframe documented in [ARCHITECTURE](docs/ARCHITECTURE.md#connectdirect-and-the-mainframe-documented-not-built)
