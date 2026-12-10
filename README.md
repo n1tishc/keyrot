@@ -354,7 +354,10 @@ once took planning 17,000 endpoints from 1.0 s to under 50 ms.
 A terminal console over the CLI: one row per endpoint with its audit findings, programme status and
 due date, the selected endpoint's findings underneath, and an output pane. `d` dry-runs the selected
 endpoint, `R` rotates it with a live transfer job running during the rotation (after a `y`
-confirmation), `A` rotates all, `s` runs `simulate`. Every action runs this same binary as a
+confirmation), `A` rotates all, `s` runs `simulate`. A LAST RUN column shows each endpoint's outcome in this
+session (ROTATED, SKIPPED with the window reason, FAILED or ROLLED BACK). If a rotated endpoint still
+has findings, none of them about the new credential, the console says they concern credentials keyrot
+doesn't own (such as a shared jump-host key), which need a person. Every action runs this same binary as a
 subprocess (`audit --json`, `program --json`, `rotate ...`), so the results, the inventory DB and the
 audit log are exactly what the CLI produces. Built with Bubble Tea; the model is unit-tested with a
 fake runner.

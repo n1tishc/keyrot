@@ -146,3 +146,49 @@ func TestViewHandlesTinyTerminals(t *testing.T) {
 		t.Fatalf("view: %q", v)
 	}
 }
+
+func TestLastRunColumnFollowsRotateOutput(t *testing.T) {
+	m, _ := newFakeModel(t)
+	m.rows[0].Findings = []audit.Finding{{Endpoint: "vendor-a", Severity: audit.SeverityError, Code: "UNKNOWN_KEY", Fingerprint: "SHA256:other"}}
+	for _, l := range []string{
+		"SUCCESS  vendor-a rotated in 2.251s",
+		"  old key  SHA256:old  (revoked, verified rejected)",
+		"  new key  SHA256:new  lab/.keys/vendor-a/id",
+		"SKIPPED  vendor-d: outside rotation window (Sat,Sun 02:00-06:00 America/Chicago); now Thu 07:54 CST",
+	} {
+		nm, _ := m.Update(lineMsg(l))
+		m = nm.(tuiModel)
+	}
+	a, d := m.runs["vendor-a"], m.runs["vendor-d"]
+	if a.Status != "ROTATED" || a.NewFP != "SHA256:new" {
+		t.Errorf("vendor-a: %+v", a)
+	}
+	if d.Status != "SKIPPED" || !strings.HasPrefix(d.Detail, "outside rotation window") {
+		t.Errorf("vendor-d: %+v", d)
+	}
+	v := m.View()
+	for _, want := range []string{"LAST RUN", "ROTATED", "SKIPPED", "not ours: they need a person"} {
+		if !strings.Contains(v, want) {
+			t.Errorf("view lacks %q", want)
+		}
+	}
+}
+
+func TestLastRunRecordsFailureAndRollback(t *testing.T) {
+	runs, cur := map[string]lastRun{}, ""
+	for _, l := range []string{
+		"FAILED   vendor-a at VERIFY_REVOKED",
+		"  error: injected failure (rollback drill) after VERIFY_REVOKED completed",
+		"  rollback: OK - server-side trust (authorized_keys / partner trust list) and client credential restored and verified",
+		"transfers: 59 ok, 0 failed",
+	} {
+		noteResult(runs, &cur, l, time.Now())
+	}
+	r := runs["vendor-a"]
+	if r.Status != "ROLLED BACK" || !strings.Contains(r.Detail, "at VERIFY_REVOKED") || !strings.Contains(r.Detail, "injected failure") {
+		t.Errorf("got %+v", r)
+	}
+	if len(runs) != 1 {
+		t.Errorf("unexpected entries: %+v", runs)
+	}
+}

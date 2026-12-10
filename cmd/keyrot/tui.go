@@ -82,6 +82,45 @@ type doneMsg struct{ err error }
 
 type tickMsg struct{}
 
+// lastRun is the outcome of the most recent rotation of one endpoint in this console session,
+// read from rotate's result lines (SUCCESS / SKIPPED / FAILED).
+type lastRun struct {
+	Status string // ROTATED, SKIPPED, FAILED, ROLLED BACK
+	Detail string
+	NewFP  string // fingerprint of the new credential after ROTATED
+	At     time.Time
+}
+
+// noteResult updates runs from one line of rotate output. current is the endpoint the
+// following detail lines ("  new key ...", "  rollback: OK ...") belong to.
+func noteResult(runs map[string]lastRun, current *string, l string, now time.Time) {
+	fields := strings.Fields(l)
+	switch {
+	case strings.HasPrefix(l, "SUCCESS  ") && len(fields) >= 2:
+		*current = fields[1]
+		runs[*current] = lastRun{Status: "ROTATED", Detail: strings.Join(fields[2:], " "), At: now}
+	case strings.HasPrefix(l, "SKIPPED  ") && len(fields) >= 2:
+		name, reason, _ := strings.Cut(strings.TrimPrefix(l, "SKIPPED  "), ": ")
+		*current = ""
+		runs[name] = lastRun{Status: "SKIPPED", Detail: reason, At: now}
+	case strings.HasPrefix(l, "FAILED   ") && len(fields) >= 2:
+		*current = fields[1]
+		runs[*current] = lastRun{Status: "FAILED", Detail: strings.Join(fields[2:], " "), At: now}
+	case *current != "" && strings.HasPrefix(l, "  new key  ") && len(fields) >= 3:
+		r := runs[*current]
+		r.NewFP = fields[2]
+		runs[*current] = r
+	case *current != "" && strings.HasPrefix(l, "  rollback: OK"):
+		r := runs[*current]
+		r.Status, r.Detail = "ROLLED BACK", r.Detail+"; rolled back, old credential verified"
+		runs[*current] = r
+	case *current != "" && strings.HasPrefix(l, "  error: "):
+		r := runs[*current]
+		r.Detail += " (" + strings.TrimPrefix(l, "  error: ") + ")"
+		runs[*current] = r
+	}
+}
+
 // tuiAction is one subprocess run, optionally with a live transfer job against `traffic` around it.
 type tuiAction struct {
 	label        string
@@ -237,11 +276,15 @@ type tuiModel struct {
 	out    []string
 	scroll int // lines scrolled up from the bottom of the output
 
+	runs    map[string]lastRun // this session's rotation outcomes, by endpoint
+	runsFor string             // endpoint the next result detail line belongs to
+
 	width, height int
 }
 
 func newTUIModel(inv *inventory.Inventory, refresh func() tea.Msg, start func(tuiAction) <-chan tea.Msg) tuiModel {
-	m := tuiModel{inv: inv, refresh: refresh, start: start, width: 120, height: 40, busy: "loading", ticking: true}
+	m := tuiModel{inv: inv, refresh: refresh, start: start, width: 120, height: 40, busy: "loading", ticking: true,
+		runs: map[string]lastRun{}}
 	for _, e := range inv.Endpoints { // show the inventory immediately; findings arrive with the first refresh
 		r := tuiRow{Name: e.Name, Vendor: e.Vendor, Protocol: e.Protocol, Window: e.RotationWindow.String()}
 		if r.Protocol == "" {
@@ -301,6 +344,7 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case lineMsg:
 		m.out = append(m.out, string(msg))
+		noteResult(m.runs, &m.runsFor, string(msg), time.Now())
 		return m, waitFor(m.stream)
 
 	case doneMsg:
@@ -445,6 +489,28 @@ func statusStyle(s string) lipgloss.Style {
 	return stDim
 }
 
+func runStyle(s string) lipgloss.Style {
+	switch s {
+	case "ROTATED":
+		return stGreen
+	case "SKIPPED", "ROLLED BACK":
+		return stYellow
+	case "FAILED":
+		return stRed
+	}
+	return stDim
+}
+
+// findingsMention reports whether any finding is about the credential with fingerprint fp.
+func findingsMention(fs []audit.Finding, fp string) bool {
+	for _, f := range fs {
+		if f.Fingerprint == fp {
+			return true
+		}
+	}
+	return false
+}
+
 func outputStyle(l string) lipgloss.Style {
 	switch {
 	case strings.Contains(l, "FAIL"), strings.Contains(l, "ERROR"), strings.Contains(l, "error:"):
@@ -505,9 +571,10 @@ func (m tuiModel) View() string {
 	line("")
 
 	// endpoint table
-	cols := []int{2, 11, 17, 6, 36, 16, 12, 10}
+	cols := []int{2, 11, 17, 6, 36, 14, 12, 11, 11}
 	head := pad("", cols[0]) + pad("ENDPOINT", cols[1]) + pad("VENDOR", cols[2]) + pad("PROTO", cols[3]) +
-		pad("WINDOW", cols[4]) + pad("FINDINGS", cols[5]) + pad("PROGRAMME", cols[6]) + pad("DUE", cols[7])
+		pad("WINDOW", cols[4]) + pad("FINDINGS", cols[5]) + pad("PROGRAMME", cols[6]) + pad("DUE", cols[7]) +
+		pad("LAST RUN", cols[8])
 	line(stHead.Render(cut(head, w)))
 	for i, r := range m.rows {
 		findings := "-"
@@ -545,7 +612,13 @@ func (m tuiModel) View() string {
 		} else if findings == "-" {
 			fst = stDim
 		}
-		line(left + fst.Render(pad(findings, cols[5])) + statusStyle(status).Render(pad(status, cols[6])) + pad(due, cols[7]))
+		run := m.runs[r.Name]
+		runText := run.Status
+		if runText == "" {
+			runText = "-"
+		}
+		line(left + fst.Render(pad(findings, cols[5])) + statusStyle(status).Render(pad(status, cols[6])) + pad(due, cols[7]) +
+			runStyle(run.Status).Render(pad(runText, cols[8])))
 	}
 	line("")
 
@@ -575,6 +648,18 @@ func (m tuiModel) View() string {
 		if sel.Note != "" {
 			line(statusStyle(sel.Status).Render(cut("  programme: "+sel.Note, w)))
 			used++
+		}
+		if run, ok := m.runs[sel.Name]; ok {
+			text := fmt.Sprintf("  last run %s: %s", run.At.Format("15:04:05"), run.Status)
+			if run.Detail != "" {
+				text += " · " + run.Detail
+			}
+			line(runStyle(run.Status).Render(cut(text, w)))
+			used++
+			if run.Status == "ROTATED" && run.NewFP != "" && len(sel.Findings) > 0 && !findingsMention(sel.Findings, run.NewFP) {
+				line(stYellow.Render(cut("  our credential was rotated; the findings above are about other credentials, not ours: they need a person", w)))
+				used++
+			}
 		}
 	}
 	line("")
