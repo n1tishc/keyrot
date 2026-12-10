@@ -48,6 +48,15 @@ authenticate to external vendor SFTP endpoints, and for diagnosing what goes wro
    ```bash
    jq -c 'select(.host=="vendor-a") | {ts,action,result}' .keyrot/audit.log.jsonl | tail
    ```
+   Then check it without keyrot: send one file with plain OpenSSH and the new key, and have the
+   vendor confirm it arrived (or watch the first scheduled job after the change):
+   ```bash
+   sftp -P 2221 -i lab/.keys/vendor-a.current -o IdentitiesOnly=yes -o IdentityAgent=none \
+     -o UserKnownHostsFile=lab/.keys/known_hosts svc_edt@localhost <<< 'put file.csv upload/'
+   ```
+   In the fleet lab, `make prove-delivery FLEET_HOST=fleet-NN` does this end to end: rotate, upload
+   with `sftp`, compare the SHA-256 inside the container, find the new key in the vendor's sshd log,
+   and confirm the old key gets `Permission denied`.
 
 6. **Housekeeping.** Remote backups (`authorized_keys.keyrot-bak-*`) are kept for the change's
    retention period, then removed.

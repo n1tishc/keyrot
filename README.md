@@ -317,6 +317,13 @@ becomes 0777, so sshd StrictModes rejects every key. Audit reports `SCAN_FAILED 
 "no changes made" and a StrictModes hint, and doesn't stop the others. `make fleet-fix` (or
 `fleet-seed`) undoes it.
 
+`make prove-delivery` (or `FLEET_HOST=fleet-NN`, default fleet-04) checks a rotation with tools
+other than keyrot. It rotates the vendor, then plain OpenSSH `sftp` uploads a named file with only
+the new key. Inside the container (`docker exec`) the file has the same SHA-256, the vendor's sshd
+log shows `Accepted publickey` for the new key's fingerprint, `sftp` with the old key gets
+`Permission denied`, and `authorized_keys` holds only the new key. The file stays in the vendor's
+`upload/` folder.
+
 ## Sizing the programme: `keyrot simulate`
 
 ```bash

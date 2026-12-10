@@ -81,6 +81,10 @@ FLEET_HOST ?= fleet-09
 fleet-break: ## Fault injection: chmod 777 ~/.ssh on FLEET_HOST (default fleet-09) so StrictModes rejects all keys
 	./lab/fleet/fleet.sh break $(FLEET_HOST)
 
+.PHONY: prove-delivery
+prove-delivery: build ## Rotate FLEET_HOST (default fleet-04), then deliver a file with OpenSSH + the new key and check it in the container
+	./scripts/prove-delivery.sh $(if $(filter command line,$(origin FLEET_HOST)),$(FLEET_HOST),fleet-04)
+
 .PHONY: fleet-fix
 fleet-fix: ## Undo fleet-break (fleet-seed also undoes it)
 	./lab/fleet/fleet.sh fix $(FLEET_HOST)
