@@ -57,6 +57,8 @@ make demo      # scan -> audit -> rotate-all (while a transfer job runs) -> audi
   notice emails and exports an iCalendar file with notify-by reminders.
 * **Programme sizing**: `keyrot simulate --endpoints 17000` plans a synthetic estate with the same
   planner: statuses, weekly rotations and notices, the peak week and the engine time it needs.
+* **Operator console**: `keyrot tui` shows status, findings and the programme per endpoint, and runs
+  dry runs, rotations (with live traffic) and simulations through the same CLI.
 * **Audit trail**: every state-changing step is appended to a JSONL log (fsync per event).
 * **KPI report**: one static HTML page with key age buckets, keys due, violations by type, rotation
   success rate, mean rotation time and last rotation per vendor.
@@ -317,6 +319,20 @@ bottleneck. The vendor conversations and notices are.
 Sizing it found two hot spots in the planner. `time.LoadLocation` re-read the zoneinfo file for
 every window lookup, and the endpoint lookup was O(n²). Caching the zones and indexing endpoints
 once took planning 17,000 endpoints from 1.0 s to under 50 ms.
+
+## Operator console: `keyrot tui`
+
+```bash
+./bin/keyrot tui
+```
+
+A terminal console over the CLI: one row per endpoint with its audit findings, programme status and
+due date, the selected endpoint's findings underneath, and an output pane. `d` dry-runs the selected
+endpoint, `R` rotates it with a live transfer job running during the rotation (after a `y`
+confirmation), `A` rotates all, `s` runs `simulate`. Every action runs this same binary as a
+subprocess (`audit --json`, `program --json`, `rotate ...`), so the results, the inventory DB and the
+audit log are exactly what the CLI produces. Built with Bubble Tea; the model is unit-tested with a
+fake runner.
 
 ## KPI report
 
