@@ -340,6 +340,13 @@ func (r *Rotator) rollback(ctx context.Context, st *state, res *rotate.Result, s
 		if st.cutover && !bridged && len(errs) > 0 {
 			done = append(done, "clients left on the new certificate (still trusted)")
 		}
+		if bridged && len(errs) == 0 {
+			// A job that loaded the NEW certificate just before the repoint may connect after
+			// the restore removes it: give it the same grace as before REVOKE.
+			if d := rotate.GraceWait(rctx, r.Cfg.Grace); d != "" {
+				done = append(done, d)
+			}
+		}
 		if st.staged && len(errs) == 0 {
 			err := r.Partner.Put(rctx, st.snap)
 			if err == nil {

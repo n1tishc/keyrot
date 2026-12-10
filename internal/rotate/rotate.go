@@ -391,6 +391,13 @@ func (r *Rotator) rollback(ctx context.Context, st *state, res *Result, step fun
 				done = append(done, "client key pointer restored")
 			}
 		}
+		if bridged && len(errs) == 0 {
+			// Same reason as the grace before REVOKE: a job that loaded the NEW key just before
+			// the repoint may authenticate after the restore removes it.
+			if d := graceWait(rctx, r.Cfg.Grace); d != "" {
+				done = append(done, d)
+			}
+		}
 		if st.staged && len(errs) == 0 {
 			if err := r.restoreServer(rctx, st, st.snap); err != nil {
 				errs = append(errs, fmt.Errorf("restore authorized_keys: %w (manual restore from %s)", err, st.snap.BackupRef))
@@ -502,3 +509,19 @@ func joinDetail(parts []string) string {
 	}
 	return out
 }
+
+// graceWait pauses for grace (unless ctx ends first) and describes the pause for the step detail.
+func graceWait(ctx context.Context, grace time.Duration) string {
+	if grace <= 0 {
+		return ""
+	}
+	select {
+	case <-time.After(grace):
+		return fmt.Sprintf("waited %s for in-flight jobs on the new key", grace)
+	case <-ctx.Done():
+		return ""
+	}
+}
+
+// GraceWait is graceWait for the certificate engine.
+func GraceWait(ctx context.Context, grace time.Duration) string { return graceWait(ctx, grace) }

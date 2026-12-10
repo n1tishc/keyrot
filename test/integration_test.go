@@ -232,9 +232,11 @@ func TestRotateRollbackDrill(t *testing.T) {
 	oldTarget, _ := os.Readlink(inv.CurrentKeyPath(e))
 
 	// A job keeps transferring through the whole drill: rollback must not open an auth gap
-	// either (clients are moved back before the new key is removed).
+	// either (clients are moved back before the new key is removed). The grace period is what
+	// covers a job attempt that loaded the old key just before CUTOVER; with --grace 0 such an
+	// attempt can authenticate after REVOKE, which flaked in CI.
 	waitJob := startJob(t, "vendor-b", 6*time.Second)
-	r := keyrot(t, "rotate", "--host", "vendor-b", "--force", "--grace", "0", "--drill-fail-at", "VERIFY_REVOKED", "--json")
+	r := keyrot(t, "rotate", "--host", "vendor-b", "--force", "--grace", "1s", "--drill-fail-at", "VERIFY_REVOKED", "--json")
 	waitJob()
 	if r.code != 1 {
 		t.Fatalf("drill exit = %d, want 1\n%s%s", r.code, r.stdout, r.stderr)

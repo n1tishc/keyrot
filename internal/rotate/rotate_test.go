@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 
@@ -372,5 +373,33 @@ func TestNoAuthGapDuringRotationOrRollback(t *testing.T) {
 				t.Fatalf("transfers would fail during the run:\n%s", strings.Join(gaps, "\n"))
 			}
 		})
+	}
+}
+
+// A job that loaded the NEW key just before rollback repoints clients may authenticate after the
+// restore removes that key, so rollback waits the grace period in between (as before REVOKE).
+func TestRollbackWaitsGraceBeforeRemovingNewKey(t *testing.T) {
+	const grace = 40 * time.Millisecond
+	h := newHarness(t)
+	var repointAt, removeAt time.Time
+	h.keys.onPoint = func() { repointAt, removeAt = time.Now(), time.Time{} } // keep the last repoint (rollback)
+	h.host.onChange = func() {
+		if !repointAt.IsZero() && removeAt.IsZero() {
+			removeAt = time.Now()
+		}
+	}
+	res := h.runCfg(t, Config{FailAt: StepVerifyRevoked, Grace: grace})
+	if !res.RolledBack {
+		t.Fatalf("expected a rolled-back failure: %+v", res)
+	}
+	if repointAt.IsZero() || removeAt.IsZero() {
+		t.Fatalf("repoint at %v, restore at %v", repointAt, removeAt)
+	}
+	if gap := removeAt.Sub(repointAt); gap < grace {
+		t.Errorf("new key removed %v after clients moved back, want >= %v", gap, grace)
+	}
+	last := res.Steps[len(res.Steps)-1]
+	if last.Step != StepRollback || !strings.Contains(last.Detail, "waited") {
+		t.Errorf("rollback detail = %q", last.Detail)
 	}
 }
