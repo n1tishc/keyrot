@@ -159,7 +159,7 @@ seed() {
     key="$name/initial_${type}${bits/#0/}"
     gen_key "$KEYS_DIR/$key" "$type" "$bits" "svc_edt@edt-platform created=$date host=$name"
 
-    docker exec -u "$ACCOUNT" "keyrot-$name" sh -c 'chmod 755 /config && mkdir -p /config/.ssh /config/upload && chmod 700 /config/.ssh && chmod 755 /config/upload'
+    docker exec -u "$ACCOUNT" "keyrot-$name" sh -c 'chmod 755 /config && mkdir -p /config/.ssh /config/upload && chmod 700 /config/.ssh && chmod 755 /config/upload && rm -f /config/upload/delivery-*'
     {
       cat "$KEYS_DIR/$key.pub"
       [[ $shared == shared ]] && cat "$KEYS_DIR/rogue/ops_shared_rsa2048.pub"

@@ -322,7 +322,7 @@ other than keyrot. It rotates the vendor, then plain OpenSSH `sftp` uploads a na
 the new key. Inside the container (`docker exec`) the file has the same SHA-256, the vendor's sshd
 log shows `Accepted publickey` for the new key's fingerprint, `sftp` with the old key gets
 `Permission denied`, and `authorized_keys` holds only the new key. The file stays in the vendor's
-`upload/` folder.
+`upload/` folder until the next `make fleet-seed`.
 
 ## Sizing the programme: `keyrot simulate`
 

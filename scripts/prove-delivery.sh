@@ -12,7 +12,8 @@
 #
 # Default vendor: fleet-04 (an RSA-2048 key from 2023). Any of fleet-01 .. fleet-16 works, but
 # fleet-03, -08 and -13 have weekend change windows, so rotate skips them on weekdays.
-# The file is left in the vendor's upload/ folder. `make fleet-seed` puts the keys back.
+# The file is left in the vendor's upload/ folder. `make fleet-seed` puts the keys back and
+# deletes the delivery-* files.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -31,9 +32,10 @@ fp()   { ssh-keygen -lf "$1" | awk '{print $2, $4}'; }
 current_key() { echo "$keys/$(readlink "$keys/$name.current")"; }
 
 # sftp_as KEY - plain OpenSSH sftp with exactly this key: no agent, no other identities, no
-# password fallback, pinned host key. Batch commands come from stdin.
+# password fallback, pinned host key. Batch commands come from stdin. TZ=UTC so its `ls -l`
+# times match the container's.
 sftp_as() {
-  sftp -b - -P "$port" -i "$1" \
+  TZ=UTC sftp -b - -P "$port" -i "$1" \
     -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes \
     -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no \
     -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys/known_hosts" \
@@ -58,7 +60,7 @@ echo "now: $new  $(fp "$new")"
 step "3/7  Upload a file with OpenSSH sftp and the NEW key"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-file="delivery-$name-$(date +%Y%m%dT%H%M%S).csv"
+file="delivery-$name-$(date -u +%Y%m%dT%H%M%SZ).csv"   # UTC, like the container's clock
 {
   echo "invoice,amount,currency"
   for i in $(seq 1 20); do echo "INV-$RANDOM$i,$((RANDOM % 9000 + 100)).$((RANDOM % 90 + 10)),USD"; done
