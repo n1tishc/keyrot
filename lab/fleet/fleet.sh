@@ -5,6 +5,9 @@
 #   fleet.sh seed    reset every vendor's authorized_keys, key pointers and known_hosts
 #   fleet.sh down    stop the containers (keeps volumes)
 #   fleet.sh reset   destroy volumes, keys and keyrot state, then start fresh
+#   fleet.sh break [fleet-NN]  fault injection: chmod 777 the vendor's ~/.ssh (default fleet-09), so
+#                              sshd StrictModes rejects every key - the real failure from the RCA notes
+#   fleet.sh fix [fleet-NN]    undo break (seed also undoes it)
 #
 # Seeded starting state (same rules as lab/bootstrap.sh):
 #   4 vendors  RSA-2048 key from 2022-2024     -> WEAK_KEY_SIZE + KEY_TOO_OLD
@@ -179,7 +182,22 @@ seed() {
   log "try: ./bin/keyrot -i lab/fleet/inventory.yaml audit"
 }
 
+# sftp_vendor checks that $1 is one of the SFTP vendors (fleet-01..16).
+sftp_vendor() {
+  [[ $1 =~ ^fleet-(0[1-9]|1[0-6])$ ]] || die "$1: break/fix needs an SFTP vendor, fleet-01..fleet-16"
+}
+
 case "${1:-}" in
+  break)
+    name="${2:-fleet-09}"; sftp_vendor "$name"
+    docker exec -u "$ACCOUNT" "keyrot-$name" chmod 777 /config/.ssh
+    log "$name: ~/.ssh is now 0777, so sshd StrictModes refuses every key (undo: make fleet-fix)"
+    ;;
+  fix)
+    name="${2:-fleet-09}"; sftp_vendor "$name"
+    docker exec -u "$ACCOUNT" "keyrot-$name" chmod 700 /config/.ssh
+    log "$name: ~/.ssh is back to 0700"
+    ;;
   up)
     log "starting 20 vendor containers"
     "${COMPOSE[@]}" up -d --wait
@@ -192,5 +210,5 @@ case "${1:-}" in
     rm -rf "$KEYS_DIR" "$STATE_DIR"
     "$0" up
     ;;
-  *) die "usage: $0 up|seed|down|reset" ;;
+  *) die "usage: $0 up|seed|down|reset|break [fleet-NN]|fix [fleet-NN]" ;;
 esac

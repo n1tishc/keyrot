@@ -311,6 +311,12 @@ and server certificate; `lab/fleet/fleet-ops.sh` is their trust-list hook. `make
 resets the fleet; `./bin/keyrot -i lab/fleet/inventory.yaml tui` shows it in the console. Vendor
 names are invented.
 
+`make fleet-break` reproduces a real failure on fleet-09 (or `FLEET_HOST=fleet-NN`): its `~/.ssh`
+becomes 0777, so sshd StrictModes rejects every key. Audit reports `SCAN_FAILED AUTH_FAILED`, and
+`rotate --all` gives 16 succeeded, 1 failed, 3 skipped. The broken vendor fails at PREFLIGHT with
+"no changes made" and a StrictModes hint, and doesn't stop the others. `make fleet-fix` (or
+`fleet-seed`) undoes it.
+
 ## Sizing the programme: `keyrot simulate`
 
 ```bash

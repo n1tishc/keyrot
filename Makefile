@@ -76,6 +76,15 @@ fleet-down: ## Stop the fleet (keeps volumes)
 fleet-reset: ## Destroy fleet volumes, keys and state, then start fresh
 	./lab/fleet/fleet.sh reset
 
+FLEET_HOST ?= fleet-09
+.PHONY: fleet-break
+fleet-break: ## Fault injection: chmod 777 ~/.ssh on FLEET_HOST (default fleet-09) so StrictModes rejects all keys
+	./lab/fleet/fleet.sh break $(FLEET_HOST)
+
+.PHONY: fleet-fix
+fleet-fix: ## Undo fleet-break (fleet-seed also undoes it)
+	./lab/fleet/fleet.sh fix $(FLEET_HOST)
+
 # ---------------------------------------------------------------- demo
 .PHONY: demo
 demo: build ## End-to-end demo: reset -> scan -> audit -> rotate-all (+ live transfers) -> report
