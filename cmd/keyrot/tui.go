@@ -399,8 +399,8 @@ func (m tuiModel) key(k string) (tea.Model, tea.Cmd) {
 				args: []string{"rotate", "--host", sel.Name}, traffic: sel.Name, refreshAfter: true}
 		}
 	case "A":
-		m.confirm = &tuiAction{label: "rotate ALL endpoints (concurrency 2)",
-			args: []string{"rotate", "--all", "--concurrency", "2"}, refreshAfter: true}
+		m.confirm = &tuiAction{label: "rotate ALL endpoints (concurrency 8)",
+			args: []string{"rotate", "--all", "--concurrency", "8"}, refreshAfter: true}
 	case "s":
 		return m.run(tuiAction{label: "simulate 17,000 exchanges", args: []string{"simulate", "--endpoints", "17000"}})
 	}

@@ -57,6 +57,8 @@ make demo      # scan -> audit -> rotate-all (while a transfer job runs) -> audi
   notice emails and exports an iCalendar file with notify-by reminders.
 * **Programme sizing**: `keyrot simulate --endpoints 17000` plans a synthetic estate with the same
   planner: statuses, weekly rotations and notices, the peak week and the engine time it needs.
+* **Fleet lab**: 20 more vendors (16 SFTP, 4 FTPS) in a separate compose project; `rotate --all
+  --concurrency 8` rotates the fleet in about 8 s with live traffic on both protocols, 0 failed.
 * **Operator console**: `keyrot tui` shows status, findings and the programme per endpoint, and runs
   dry runs, rotations (with live traffic) and simulations through the same CLI.
 * **Audit trail**: every state-changing step is appended to a JSONL log (fsync per event).
@@ -285,6 +287,29 @@ means no such slot exists, which is worth knowing weeks ahead rather than on the
 audit log. `--ics` exports the schedule with a reminder at each notify-by time. Exit code 2 when
 anything is OVERDUE, AT_RISK or UNREACHABLE. The weekly routine is in the
 [runbook](docs/RUNBOOK.md#running-the-rotation-programme-weekly).
+
+## Fleet: 20 live vendors, SFTP and FTPS
+
+```bash
+make fleet-up                                   # 16 SFTP (localhost:2301-2316) + 4 FTPS (localhost:2317-2320)
+./bin/keyrot -i lab/fleet/inventory.yaml audit  # 16 violations, 5 warnings
+./bin/keyrot -i lab/fleet/inventory.yaml rotate --all --concurrency 8
+```
+```
+17 succeeded, 0 failed, 3 skipped                                  # about 8 s wall time
+transfers: 135 ok, 0 failed | SHA256:2KwV6mObVB4s×40 | SHA256:TDBfe2bMtmDY×95   # live SFTP job on fleet-02
+transfers: 105 ok, 0 failed | SHA256:uDj9TmfEFiXN×32 | SHA256:4rdOJBmaNFP7×73   # live FTPS job on fleet-18
+```
+
+A second, separate lab (`lab/fleet/`): its own compose project, inventory, keys and state, so the
+4-vendor lab is untouched. The seeded mix: on SFTP, four weak, years-old RSA-2048 keys, three
+RSA-4096 keys coming due, nine healthy ed25519 keys and a shared "ops-shared" key on two vendors;
+on FTPS (mutual TLS), two client certificates about to expire and an expired legacy certificate a
+vendor still trusts. Three vendors have weekend change windows, so a weekday `rotate --all` skips
+them. The FTPS vendors use the same vsftpd image as vendor-d, each with its own passive port range
+and server certificate; `lab/fleet/fleet-ops.sh` is their trust-list hook. `make fleet-seed`
+resets the fleet; `./bin/keyrot -i lab/fleet/inventory.yaml tui` shows it in the console. Vendor
+names are invented.
 
 ## Sizing the programme: `keyrot simulate`
 

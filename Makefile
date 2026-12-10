@@ -57,6 +57,25 @@ lab-reset: ## Destroy lab volumes, client keys and keyrot state, then start fres
 lab-logs: ## Tail sshd/vsftpd logs from all vendors
 	$(COMPOSE) logs -f --tail=50
 
+# ---------------------------------------------------------------- fleet (20 more vendors)
+# Separate compose project, inventory, keys and state: the 4-vendor lab is untouched.
+# Use with:  ./bin/keyrot -i lab/fleet/inventory.yaml <command>
+.PHONY: fleet-up
+fleet-up: build ## Start the 20-vendor fleet (16 SFTP :2301-2316, 4 FTPS :2317-2320) and seed it
+	./lab/fleet/fleet.sh up
+
+.PHONY: fleet-seed
+fleet-seed: ## Re-seed the fleet to its starting state (keeps client key files)
+	./lab/fleet/fleet.sh seed
+
+.PHONY: fleet-down
+fleet-down: ## Stop the fleet (keeps volumes)
+	./lab/fleet/fleet.sh down
+
+.PHONY: fleet-reset
+fleet-reset: ## Destroy fleet volumes, keys and state, then start fresh
+	./lab/fleet/fleet.sh reset
+
 # ---------------------------------------------------------------- demo
 .PHONY: demo
 demo: build ## End-to-end demo: reset -> scan -> audit -> rotate-all (+ live transfers) -> report

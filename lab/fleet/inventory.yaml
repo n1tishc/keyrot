@@ -1,0 +1,194 @@
+# keyrot fleet inventory: 20 vendor endpoints, 16 SFTP + 4 FTPS (lab/fleet/docker-compose.yml).
+#
+# Use it with -i:  ./bin/keyrot -i lab/fleet/inventory.yaml audit
+# Paths below resolve against this file's directory, so keys and state stay inside lab/fleet/.
+# Vendor names are invented.
+
+settings:
+  keys_dir: .keys
+  known_hosts: .keys/known_hosts
+  tls_pins: .keys/tls_pins
+  state_dir: .state
+
+policy:
+  allowed_key_types: [ssh-ed25519, ecdsa-sha2-nistp256, ecdsa-sha2-nistp384, ssh-rsa]
+  min_rsa_bits: 3072
+  max_key_age_days: 90
+  rotation_due_warning_days: 14
+  cert_validity_days: 365
+  cert_expiry_warning_days: 30
+  vendor_notice_days: 7
+
+endpoints:
+  - name: fleet-01
+    host: localhost
+    port: 2301
+    account: svc_edt
+    vendor: Asterwick Freight
+    contact: sftp-ops@asterwick.example
+
+  - name: fleet-02
+    host: localhost
+    port: 2302
+    account: svc_edt
+    vendor: Bluefen Payroll
+    contact: sftp-ops@bluefen.example
+
+  - name: fleet-03
+    host: localhost
+    port: 2303
+    account: svc_edt
+    vendor: Cedarholm Insurance
+    contact: sftp-ops@cedarholm.example
+    notice_days: 14
+    rotation_window:
+      days: [Sat, Sun]
+      start: "02:00"
+      end: "06:00"
+      timezone: America/Chicago
+
+  - name: fleet-04
+    host: localhost
+    port: 2304
+    account: svc_edt
+    vendor: Delvane Pharmacy Benefits
+    contact: sftp-ops@delvane.example
+
+  - name: fleet-05
+    host: localhost
+    port: 2305
+    account: svc_edt
+    vendor: Elmcrest Credit Union
+    contact: sftp-ops@elmcrest.example
+    notice_days: 14
+
+  - name: fleet-06
+    host: localhost
+    port: 2306
+    account: svc_edt
+    vendor: Farrowgate Logistics
+    contact: sftp-ops@farrowgate.example
+
+  - name: fleet-07
+    host: localhost
+    port: 2307
+    account: svc_edt
+    vendor: Granmoor Health
+    contact: sftp-ops@granmoor.example
+
+  - name: fleet-08
+    host: localhost
+    port: 2308
+    account: svc_edt
+    vendor: Harrowby Securities
+    contact: sftp-ops@harrowby.example
+    notice_days: 14
+    rotation_window:
+      days: [Sat, Sun]
+      start: "02:00"
+      end: "06:00"
+      timezone: America/New_York
+
+  - name: fleet-09
+    host: localhost
+    port: 2309
+    account: svc_edt
+    vendor: Ironvale Retirement
+    contact: sftp-ops@ironvale.example
+
+  - name: fleet-10
+    host: localhost
+    port: 2310
+    account: svc_edt
+    vendor: Juniperlane Benefits
+    contact: sftp-ops@juniperlane.example
+
+  - name: fleet-11
+    host: localhost
+    port: 2311
+    account: svc_edt
+    vendor: Kestrelton Clearing
+    contact: sftp-ops@kestrelton.example
+    notice_days: 14
+
+  - name: fleet-12
+    host: localhost
+    port: 2312
+    account: svc_edt
+    vendor: Lakemere Mutual
+    contact: sftp-ops@lakemere.example
+
+  - name: fleet-13
+    host: localhost
+    port: 2313
+    account: svc_edt
+    vendor: Merrowind Custody Bank
+    contact: sftp-ops@merrowind.example
+    notice_days: 30
+    rotation_window:
+      days: [Sun]
+      start: "02:00"
+      end: "04:00"
+      timezone: America/Chicago
+
+  - name: fleet-14
+    host: localhost
+    port: 2314
+    account: svc_edt
+    vendor: Northcairn Data
+    contact: sftp-ops@northcairn.example
+
+  - name: fleet-15
+    host: localhost
+    port: 2315
+    account: svc_edt
+    vendor: Oakhollow Transfer Agency
+    contact: sftp-ops@oakhollow.example
+
+  - name: fleet-16
+    host: localhost
+    port: 2316
+    account: svc_edt
+    vendor: Thornbury Payments
+    contact: sftp-ops@thornbury.example
+
+  - name: fleet-17
+    protocol: ftps              # explicit FTPS; login = password + client certificate (mutual TLS)
+    host: localhost
+    port: 2317
+    account: svc_edt
+    vendor: Pinecrest Annuities
+    contact: mft-support@pinecrest.example
+    password_file: .keys/fleet-17.password
+    trust_exchange: [./fleet-ops.sh, fleet-17]
+
+  - name: fleet-18
+    protocol: ftps              # explicit FTPS; login = password + client certificate (mutual TLS)
+    host: localhost
+    port: 2318
+    account: svc_edt
+    vendor: Quarrybrook Bank
+    contact: mft-support@quarrybrook.example
+    password_file: .keys/fleet-18.password
+    trust_exchange: [./fleet-ops.sh, fleet-18]
+    notice_days: 14
+
+  - name: fleet-19
+    protocol: ftps              # explicit FTPS; login = password + client certificate (mutual TLS)
+    host: localhost
+    port: 2319
+    account: svc_edt
+    vendor: Rowanfield Logistics
+    contact: mft-support@rowanfield.example
+    password_file: .keys/fleet-19.password
+    trust_exchange: [./fleet-ops.sh, fleet-19]
+
+  - name: fleet-20
+    protocol: ftps              # explicit FTPS; login = password + client certificate (mutual TLS)
+    host: localhost
+    port: 2320
+    account: svc_edt
+    vendor: Stillwater Clearing House
+    contact: mft-support@stillwater.example
+    password_file: .keys/fleet-20.password
+    trust_exchange: [./fleet-ops.sh, fleet-20]

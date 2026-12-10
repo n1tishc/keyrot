@@ -1,0 +1,232 @@
+# keyrot fleet: 20 more vendor endpoints, separate from the 4-vendor lab.
+#
+#   fleet-01 .. fleet-16  ->  localhost:2301 .. 2316   SFTP  (account svc_edt)
+#   fleet-17 .. fleet-20  ->  localhost:2317 .. 2320   FTPS, explicit, mutual TLS;
+#                             passive ports 21100-21109, 21110-21119, 21120-21129, 21130-21139
+#
+# Own compose project ("keyrot-fleet"), own volumes, own inventory (lab/fleet/inventory.yaml) and
+# own keys/state (lab/fleet/.keys, lab/fleet/.state), so nothing here touches the main lab.
+# Same vendor images as the main lab. The FTPS services override the entrypoint only to give each
+# container its own passive port range and a server certificate in its own name.
+# Start and seed with `make fleet-up`.
+name: keyrot-fleet
+
+x-vendor: &vendor
+  build: ..
+  image: keyrot-lab-vendor:local
+  environment:
+    USER_NAME: svc_edt
+    PUID: "1000"
+    PGID: "1000"
+    TZ: Etc/UTC
+    PASSWORD_ACCESS: "false"
+    SUDO_ACCESS: "false"
+    LOG_STDOUT: "true"
+  healthcheck:
+    test: ["CMD-SHELL", "nc -z localhost 2222"]
+    interval: 2s
+    timeout: 2s
+    retries: 30
+    start_period: 5s
+  restart: unless-stopped
+
+x-ftps: &ftps
+  build: ../ftps
+  image: keyrot-lab-ftps:local
+  entrypoint:
+    - /bin/sh
+    - -c
+    - >-
+      sed -i "s/^pasv_min_port=.*/pasv_min_port=$$PASV_MIN/; s/^pasv_max_port=.*/pasv_max_port=$$PASV_MAX/" /etc/vsftpd/vsftpd.conf
+      && sed -i "s#ftps.delta-logistics.example/O=Delta Logistics#$$SERVER_CN/O=$$SERVER_ORG#" /entrypoint.sh
+      && exec /entrypoint.sh
+  healthcheck:
+    test: ["CMD-SHELL", "nc -z 127.0.0.1 21"]
+    interval: 2s
+    timeout: 2s
+    retries: 30
+    start_period: 3s
+  restart: unless-stopped
+
+services:
+  fleet-01:
+    <<: *vendor
+    container_name: keyrot-fleet-01
+    hostname: fleet-01
+    ports: ["2301:2222"]
+    volumes: ["fleet-01-config:/config"]
+
+  fleet-02:
+    <<: *vendor
+    container_name: keyrot-fleet-02
+    hostname: fleet-02
+    ports: ["2302:2222"]
+    volumes: ["fleet-02-config:/config"]
+
+  fleet-03:
+    <<: *vendor
+    container_name: keyrot-fleet-03
+    hostname: fleet-03
+    ports: ["2303:2222"]
+    volumes: ["fleet-03-config:/config"]
+
+  fleet-04:
+    <<: *vendor
+    container_name: keyrot-fleet-04
+    hostname: fleet-04
+    ports: ["2304:2222"]
+    volumes: ["fleet-04-config:/config"]
+
+  fleet-05:
+    <<: *vendor
+    container_name: keyrot-fleet-05
+    hostname: fleet-05
+    ports: ["2305:2222"]
+    volumes: ["fleet-05-config:/config"]
+
+  fleet-06:
+    <<: *vendor
+    container_name: keyrot-fleet-06
+    hostname: fleet-06
+    ports: ["2306:2222"]
+    volumes: ["fleet-06-config:/config"]
+
+  fleet-07:
+    <<: *vendor
+    container_name: keyrot-fleet-07
+    hostname: fleet-07
+    ports: ["2307:2222"]
+    volumes: ["fleet-07-config:/config"]
+
+  fleet-08:
+    <<: *vendor
+    container_name: keyrot-fleet-08
+    hostname: fleet-08
+    ports: ["2308:2222"]
+    volumes: ["fleet-08-config:/config"]
+
+  fleet-09:
+    <<: *vendor
+    container_name: keyrot-fleet-09
+    hostname: fleet-09
+    ports: ["2309:2222"]
+    volumes: ["fleet-09-config:/config"]
+
+  fleet-10:
+    <<: *vendor
+    container_name: keyrot-fleet-10
+    hostname: fleet-10
+    ports: ["2310:2222"]
+    volumes: ["fleet-10-config:/config"]
+
+  fleet-11:
+    <<: *vendor
+    container_name: keyrot-fleet-11
+    hostname: fleet-11
+    ports: ["2311:2222"]
+    volumes: ["fleet-11-config:/config"]
+
+  fleet-12:
+    <<: *vendor
+    container_name: keyrot-fleet-12
+    hostname: fleet-12
+    ports: ["2312:2222"]
+    volumes: ["fleet-12-config:/config"]
+
+  fleet-13:
+    <<: *vendor
+    container_name: keyrot-fleet-13
+    hostname: fleet-13
+    ports: ["2313:2222"]
+    volumes: ["fleet-13-config:/config"]
+
+  fleet-14:
+    <<: *vendor
+    container_name: keyrot-fleet-14
+    hostname: fleet-14
+    ports: ["2314:2222"]
+    volumes: ["fleet-14-config:/config"]
+
+  fleet-15:
+    <<: *vendor
+    container_name: keyrot-fleet-15
+    hostname: fleet-15
+    ports: ["2315:2222"]
+    volumes: ["fleet-15-config:/config"]
+
+  fleet-16:
+    <<: *vendor
+    container_name: keyrot-fleet-16
+    hostname: fleet-16
+    ports: ["2316:2222"]
+    volumes: ["fleet-16-config:/config"]
+
+  fleet-17:
+    <<: *ftps
+    container_name: keyrot-fleet-17
+    hostname: fleet-17
+    environment:
+      PASV_MIN: "21100"
+      PASV_MAX: "21109"
+      SERVER_CN: ftps.pinecrest.example
+      SERVER_ORG: Pinecrest Annuities
+    ports: ["2317:21", "21100-21109:21100-21109"]
+    volumes: ["fleet-17-state:/var/lib/vendor"]
+
+  fleet-18:
+    <<: *ftps
+    container_name: keyrot-fleet-18
+    hostname: fleet-18
+    environment:
+      PASV_MIN: "21110"
+      PASV_MAX: "21119"
+      SERVER_CN: ftps.quarrybrook.example
+      SERVER_ORG: Quarrybrook Bank
+    ports: ["2318:21", "21110-21119:21110-21119"]
+    volumes: ["fleet-18-state:/var/lib/vendor"]
+
+  fleet-19:
+    <<: *ftps
+    container_name: keyrot-fleet-19
+    hostname: fleet-19
+    environment:
+      PASV_MIN: "21120"
+      PASV_MAX: "21129"
+      SERVER_CN: ftps.rowanfield.example
+      SERVER_ORG: Rowanfield Logistics
+    ports: ["2319:21", "21120-21129:21120-21129"]
+    volumes: ["fleet-19-state:/var/lib/vendor"]
+
+  fleet-20:
+    <<: *ftps
+    container_name: keyrot-fleet-20
+    hostname: fleet-20
+    environment:
+      PASV_MIN: "21130"
+      PASV_MAX: "21139"
+      SERVER_CN: ftps.stillwater.example
+      SERVER_ORG: Stillwater Clearing House
+    ports: ["2320:21", "21130-21139:21130-21139"]
+    volumes: ["fleet-20-state:/var/lib/vendor"]
+
+volumes:
+  fleet-01-config:
+  fleet-02-config:
+  fleet-03-config:
+  fleet-04-config:
+  fleet-05-config:
+  fleet-06-config:
+  fleet-07-config:
+  fleet-08-config:
+  fleet-09-config:
+  fleet-10-config:
+  fleet-11-config:
+  fleet-12-config:
+  fleet-13-config:
+  fleet-14-config:
+  fleet-15-config:
+  fleet-16-config:
+  fleet-17-state:
+  fleet-18-state:
+  fleet-19-state:
+  fleet-20-state:

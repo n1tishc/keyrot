@@ -1,5 +1,6 @@
 # --- Secrets: never commit key material -------------------------------------
 lab/.keys/
+lab/fleet/.keys/
 *.pem
 id_rsa*
 id_ed25519*
@@ -7,6 +8,7 @@ id_ecdsa*
 
 # --- keyrot runtime state ---------------------------------------------------
 .keyrot/
+lab/fleet/.state/
 *.db
 *.db-journal
 *.db-wal
