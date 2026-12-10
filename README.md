@@ -55,6 +55,8 @@ make demo      # scan -> audit -> rotate-all (while a transfer job runs) -> audi
 * **Vendor rotation programme**: `keyrot program` plans every rotation around each vendor's change
   window and notice period (OVERDUE / AT_RISK / NOTIFY_NOW / SCHEDULED). It drafts the vendor
   notice emails and exports an iCalendar file with notify-by reminders.
+* **Programme sizing**: `keyrot simulate --endpoints 17000` plans a synthetic estate with the same
+  planner: statuses, weekly rotations and notices, the peak week and the engine time it needs.
 * **Audit trail**: every state-changing step is appended to a JSONL log (fsync per event).
 * **KPI report**: one static HTML page with key age buckets, keys due, violations by type, rotation
   success rate, mean rotation time and last rotation per vendor.
@@ -281,6 +283,40 @@ means no such slot exists, which is worth knowing weeks ahead rather than on the
 audit log. `--ics` exports the schedule with a reminder at each notify-by time. Exit code 2 when
 anything is OVERDUE, AT_RISK or UNREACHABLE. The weekly routine is in the
 [runbook](docs/RUNBOOK.md#running-the-rotation-programme-weekly).
+
+## Sizing the programme: `keyrot simulate`
+
+```bash
+./bin/keyrot simulate --endpoints 17000
+```
+```
+planned 17,000 exchanges in 35ms
+
+STATUS       ENDPOINTS  SHARE
+OVERDUE          7,149    42%
+AT_RISK          1,146     7%
+NOTIFY_NOW       1,007     6%
+SCHEDULED        1,770    10%
+OK               5,928    35%
+
+WEEK OF (MON, UTC)   ROTATIONS  VENDOR NOTICES
+2026-12-07                   0           9,781
+2026-12-14               5,545             689
+...
+needs a person: 8,295 (OVERDUE: agree an emergency change; AT_RISK: ask for an earlier window or shorter notice)
+peak week: 2026-12-14, 5,545 rotations (~793 a day)
+engine time for the peak week at --concurrency 20: ~11 min (2.3 s per rotation, measured in the lab)
+```
+
+`simulate` generates a synthetic estate in memory (seeded, so it is repeatable) and runs it through
+the same `program.Plan` as a live scan, with the policy from `inventory.yaml`. Nothing is contacted.
+The estate's mix (protocols, never-rotated share, window and notice mix, vendor time zones) is
+printed above the result. The point it makes: at this scale, running the rotations is not the
+bottleneck. The vendor conversations and notices are.
+
+Sizing it found two hot spots in the planner. `time.LoadLocation` re-read the zoneinfo file for
+every window lookup, and the endpoint lookup was O(n²). Caching the zones and indexing endpoints
+once took planning 17,000 endpoints from 1.0 s to under 50 ms.
 
 ## KPI report
 

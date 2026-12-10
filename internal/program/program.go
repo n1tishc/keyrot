@@ -51,12 +51,20 @@ type Item struct {
 
 // Plan builds the program. horizon limits what counts as "scheduled" (later = OK).
 func Plan(p inventory.Policy, inv *inventory.Inventory, obs []audit.EndpointObservation, now time.Time, horizon time.Duration) []Item {
+	// Index once: a lookup per observation is O(n²) and took most of the time at 17,000 endpoints.
+	byName := make(map[string]int, len(inv.Endpoints))
+	for i := range inv.Endpoints {
+		if _, dup := byName[inv.Endpoints[i].Name]; !dup {
+			byName[inv.Endpoints[i].Name] = i
+		}
+	}
 	var out []Item
 	for _, o := range obs {
-		e, err := inv.Endpoint(o.Endpoint)
-		if err != nil {
+		idx, ok := byName[o.Endpoint]
+		if !ok {
 			continue
 		}
+		e := inv.Endpoints[idx]
 		it := Item{Endpoint: e.Name, Vendor: e.Vendor, Contact: e.Contact, Protocol: e.Protocol, Backend: e.Backend,
 			Window: e.RotationWindow.String(), NoticeDays: p.VendorNoticeDays, VendorAction: vendorAction(e)}
 		if e.NoticeDays > 0 {
