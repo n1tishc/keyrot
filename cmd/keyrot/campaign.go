@@ -14,13 +14,16 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"golang.org/x/crypto/ssh"
 
 	"github.com/n1tishc/keyrot/internal/audit"
 	"github.com/n1tishc/keyrot/internal/campaign"
 	"github.com/n1tishc/keyrot/internal/desk"
 	"github.com/n1tishc/keyrot/internal/inventory"
+	"github.com/n1tishc/keyrot/internal/rotate"
 	"github.com/n1tishc/keyrot/internal/sftpgo"
 	"github.com/n1tishc/keyrot/internal/simclock"
+	"github.com/n1tishc/keyrot/internal/sshx"
 )
 
 func newCampaignCmd(g *globalOpts) *cobra.Command {
@@ -41,7 +44,7 @@ Partners own their key pairs, so keyrot cannot simply rotate them. For each part
 Silent partners get a reminder, then an escalation, then are flagged STUCK for a person.
 A partner's question waits for a person (keyrot campaign reply): keyrot never vouches for itself.`,
 	}
-	cmd.AddCommand(newCampaignStartCmd(g), newCampaignRunCmd(g), newCampaignStatusCmd(g), newCampaignReplyCmd(g))
+	cmd.AddCommand(newCampaignStartCmd(g), newCampaignRunCmd(g), newCampaignStatusCmd(g), newCampaignReplyCmd(g), newCampaignResumeCmd(g))
 	return cmd
 }
 
@@ -87,8 +90,9 @@ func openCampaign(ctx context.Context, g *globalOpts, out io.Writer) (*campaignE
 		targets = append(targets, t)
 		env.gws[gw.Name] = gw
 	}
-	if len(targets) == 0 {
-		return nil, fmt.Errorf("no gateway in the inventory has a desk_url: campaigns run through the partner ticket desk")
+	vendors := vendorTargets(g, inv)
+	if len(targets) == 0 && len(vendors) == 0 {
+		return nil, fmt.Errorf("no gateway with a desk_url and no vendor-managed endpoint in the inventory: campaigns run through a ticket desk")
 	}
 	if env.store, err = openStore(inv); err != nil {
 		return nil, err
@@ -97,7 +101,30 @@ func openCampaign(ctx context.Context, g *globalOpts, out io.Writer) (*campaignE
 		env.store.Close()
 		return nil, err
 	}
+	env.engine.AddVendors(vendors)
 	return env, nil
+}
+
+// vendorTargets: our accounts on vendors' servers (backend: vendor). keyrot's own logins there
+// go through the same egress as our jobs (the endpoint's host:port) and check the vendor's host
+// key against our known_hosts.
+func vendorTargets(g *globalOpts, inv *inventory.Inventory) []campaign.VendorTarget {
+	var out []campaign.VendorTarget
+	day := 24 * time.Hour
+	for _, e := range inv.Endpoints {
+		if !e.IsVendorManaged() {
+			continue
+		}
+		vm, c := e.VendorManaged, e.VendorManaged.Campaign
+		out = append(out, campaign.VendorTarget{Endpoint: e.Name, Vendor: e.Vendor, Account: e.Account,
+			Desk: desk.NewClient(vm.DeskURL, desk.UserEDT), KeysDir: inv.KeysDir(), TransferLog: inv.Path(vm.TransferLog),
+			Prober: rotate.SSHProber{Dial: func(ctx context.Context, s ssh.Signer) (*sshx.Client, error) { return g.dialWith(ctx, inv, e, s) }},
+			Policy: campaign.OutPolicy{RemindAfter: time.Duration(c.RemindAfterDays) * day, EscalateAfter: time.Duration(c.EscalateAfterDays) * day,
+				StuckAfter: time.Duration(c.StuckAfterDays) * day, Grace: time.Duration(c.VerifyHours) * time.Hour, RecheckOld: day,
+				Budget: vm.FailureBudget, Window: time.Duration(vm.FailureWindowDays) * day,
+				MinRSABits: inv.Policy.MinRSABits, AllowedTypes: slices.Clone(inv.Policy.AllowedKeyTypes), Contact: e.Contact}})
+	}
+	return out
 }
 
 func gatewayPolicy(inv *inventory.Inventory, gw inventory.Gateway) func(string) campaign.Policy {
@@ -138,15 +165,16 @@ func (c *campaignEnv) gateway(name string) (string, error) {
 var dueCodes = []audit.Code{audit.KeyTooOld, audit.WeakKeySize, audit.WeakAlgorithm, audit.RotationDue, audit.DuplicateKey}
 
 func newCampaignStartCmd(g *globalOpts) *cobra.Command {
-	var gwName string
-	var accounts []string
+	var gwName, reason string
+	var accounts, endpoints []string
 	var dryRun bool
 	cmd := &cobra.Command{
 		Use:   "start",
-		Short: "Open a key change for every partner whose key is due (or for --account)",
+		Short: "Open a key change for every partner whose key is due (or for --account), or of our key on --endpoint",
 		Example: `  keyrot -i world/inventory.yaml campaign start --dry-run
   keyrot -i world/inventory.yaml campaign start
-  keyrot -i world/inventory.yaml campaign start --account cobalt`,
+  keyrot -i world/inventory.yaml campaign start --account cobalt
+  keyrot -i world/inventory.yaml campaign start --endpoint atlas --reason "RSA-2048, 900 days old"`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
 			env, err := openCampaign(ctx, g, cmd.OutOrStdout())
@@ -154,6 +182,19 @@ func newCampaignStartCmd(g *globalOpts) *cobra.Command {
 				return err
 			}
 			defer env.Close()
+			if len(endpoints) > 0 {
+				// Outbound: our key on vendors' servers.
+				for _, ep := range endpoints {
+					if dryRun {
+						fmt.Fprintf(cmd.OutOrStdout(), "would start  vendor/%s: %s\n", ep, orNone(reason))
+						continue
+					}
+					if _, err := env.engine.StartOut(ctx, ep, reason); err != nil {
+						return err
+					}
+				}
+				return nil
+			}
 			name, err := env.gateway(gwName)
 			if err != nil {
 				return err
@@ -193,6 +234,8 @@ func newCampaignStartCmd(g *globalOpts) *cobra.Command {
 	}
 	cmd.Flags().StringVar(&gwName, "gateway", "", "gateway (default: the one with a desk_url)")
 	cmd.Flags().StringSliceVar(&accounts, "account", nil, "partner account(s) to change (default: every account whose key is due)")
+	cmd.Flags().StringSliceVar(&endpoints, "endpoint", nil, "outbound: change OUR key on these vendor-managed endpoint(s)")
+	cmd.Flags().StringVar(&reason, "reason", "requested by EDT", "with --endpoint: why, for the vendor's ticket")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "only list what would start")
 	return cmd
 }
@@ -258,7 +301,11 @@ partner failing to log in is banned within seconds.`,
 					if err != nil {
 						return err
 					}
-					if len(active) == 0 {
+					out, err := env.engine.OutRotations(ctx, false)
+					if err != nil {
+						return err
+					}
+					if len(active)+len(out) == 0 {
 						fmt.Fprintln(cmd.OutOrStdout(), "no open key changes left")
 						return nil
 					}
@@ -296,13 +343,28 @@ func newCampaignStatusCmd(g *globalOpts) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			outs, err := env.engine.OutRotations(cmd.Context(), all || history)
+			if err != nil {
+				return err
+			}
 			w := cmd.OutOrStdout()
 			if asJSON {
 				enc := json.NewEncoder(w)
 				enc.SetIndent("", "  ")
-				return enc.Encode(rs)
+				if len(outs) == 0 {
+					return enc.Encode(rs) // unchanged for inbound-only inventories
+				}
+				return enc.Encode(struct {
+					Inbound  []campaign.Rotation    `json:"inbound"`
+					Outbound []campaign.OutRotation `json:"outbound"`
+				}{rs, outs})
 			}
-			printCampaign(w, env.clock, rs, history)
+			if len(rs) > 0 || len(outs) == 0 {
+				printCampaign(w, env.clock, rs, history)
+			}
+			if len(outs) > 0 {
+				printOutbound(w, env.clock, outs, history, len(rs) == 0)
+			}
 			return nil
 		},
 	}
@@ -361,19 +423,106 @@ func printCampaign(w io.Writer, clock *simclock.Clock, rs []campaign.Rotation, h
 	}
 }
 
-func newCampaignReplyCmd(g *globalOpts) *cobra.Command {
-	var gwName string
+// printOutbound: changes of OUR key on vendors' servers.
+func printOutbound(w io.Writer, clock *simclock.Clock, rs []campaign.OutRotation, history, header bool) {
+	now := clock.Now()
+	if header && clock.Simulated() {
+		fmt.Fprintf(w, "sim time %s (x%.0f)\n", now.Format("2006-01-02 Mon 15:04"), clock.Scale)
+	}
+	fmt.Fprintln(w, "\nOUTBOUND (our key on vendors' servers)")
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "ENDPOINT\tSTATE\tTICKET\tDAY\tWAITING ON\tNEW KEY\tOLD KEY\tNOW")
+	for _, r := range rs {
+		st := string(r.State)
+		switch {
+		case r.Halted != "":
+			st += " (HALTED)"
+		case r.Stuck:
+			st += " (STUCK)"
+		}
+		old := "in use"
+		switch {
+		case !r.OldGoneAt.IsZero():
+			old = "refused"
+		case !r.CutoverAt.IsZero():
+			old = "fallback"
+		}
+		note := r.Note
+		if !r.State.Active() {
+			note = r.Events[len(r.Events)-1].Msg
+		}
+		waiting := "-"
+		if who, since := r.WaitingOn(); who != "" {
+			waiting = fmt.Sprintf("%s %.1fd", who, now.Sub(since).Hours()/24)
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%.1f\t%s\t%s\t%s\t%s\n", r.Endpoint, st, orNone(r.TicketID), now.Sub(r.Started).Hours()/24,
+			waiting, orNone(shortFP(r.NewFP)), old, note)
+	}
+	tw.Flush()
+	if !history {
+		return
+	}
+	for _, r := range rs {
+		fmt.Fprintf(w, "\n%s  vendor/%s  (%s, account %s, %s)\n", r.ID, r.Endpoint, orNone(r.Vendor), r.Account, orNone(r.Reason))
+		for _, e := range r.Events {
+			fmt.Fprintf(w, "  %s  %-18s %s\n", e.At.Format("2006-01-02 15:04"), e.State, e.Msg)
+		}
+	}
+}
+
+func newCampaignResumeCmd(g *globalOpts) *cobra.Command {
+	var endpoint string
 	cmd := &cobra.Command{
-		Use:     "reply ACCOUNT MESSAGE...",
-		Short:   "Answer a partner's question on its key-change ticket (as a person at EDT)",
-		Example: `  keyrot -i world/inventory.yaml campaign reply borealis "Confirmed by phone with your support desk (ref TKT-0001)."`,
-		Args:    cobra.MinimumNArgs(2),
+		Use:   "resume --endpoint NAME WHY...",
+		Short: "Hand a halted outbound key change back to keyrot, once a person has dealt with the cause",
+		Long: `An outbound key change halts when keyrot must not go on by itself: a login at the vendor was
+inconclusive (our egress IP may be blocked), our transfers failed, or the vendor wants a key our
+policy does not allow. Deal with that first (with the vendor, by phone if need be), then resume.`,
+		Example: `  keyrot -i world/inventory.yaml campaign resume --endpoint corvid "Corvid unblocked 172.30.0.30 (call ref 4471)"`,
+		Args:    cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			env, err := openCampaign(cmd.Context(), g, nil)
 			if err != nil {
 				return err
 			}
 			defer env.Close()
+			r, err := env.engine.ResumeOut(cmd.Context(), endpoint, strings.Join(args, " "))
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "resumed %s (%s)\n", r.ID, r.State)
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&endpoint, "endpoint", "", "vendor-managed endpoint")
+	_ = cmd.MarkFlagRequired("endpoint")
+	return cmd
+}
+
+func newCampaignReplyCmd(g *globalOpts) *cobra.Command {
+	var gwName, endpoint string
+	cmd := &cobra.Command{
+		Use:     "reply (ACCOUNT | --endpoint NAME) MESSAGE...",
+		Short:   "Answer a partner's question on its key-change ticket (as a person at EDT)",
+		Example: `  keyrot -i world/inventory.yaml campaign reply borealis "Confirmed by phone with your support desk (ref TKT-0001)."`,
+		Args:    cobra.MinimumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			env, err := openCampaign(cmd.Context(), g, nil)
+			if err != nil {
+				return err
+			}
+			defer env.Close()
+			if endpoint != "" {
+				id, err := env.engine.ReplyOut(cmd.Context(), endpoint, strings.Join(args, " "))
+				if err != nil {
+					return err
+				}
+				fmt.Fprintf(cmd.OutOrStdout(), "answered on %s\n", id)
+				return nil
+			}
+			if len(args) < 2 {
+				return fmt.Errorf("usage: campaign reply ACCOUNT MESSAGE... (or --endpoint NAME MESSAGE...)")
+			}
 			name, err := env.gateway(gwName)
 			if err != nil {
 				return err
@@ -387,6 +536,7 @@ func newCampaignReplyCmd(g *globalOpts) *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&gwName, "gateway", "", "gateway (default: the one with a desk_url)")
+	cmd.Flags().StringVar(&endpoint, "endpoint", "", "answer a vendor instead (outbound key change on this endpoint)")
 	return cmd
 }
 

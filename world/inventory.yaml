@@ -76,6 +76,11 @@ endpoints:
       transfer_log: .state/outbound/transfers.jsonl   # our MFT's outbound transfer log
       failure_budget: 2      # failed logins against one vendor (ours + our jobs') before keyrot stops probing
       failure_window_days: 5
+      campaign:              # our support contract with vendors: they answer within 2 working days
+        remind_after_days: 2
+        escalate_after_days: 4
+        stuck_after_days: 10
+        verify_hours: 24     # keep the old key as a fallback this long after cutover
   - name: bering
     vendor: Bering Customs Brokers
     contact: edi-support@bering-customs.example

@@ -66,19 +66,20 @@ type Target struct {
 
 // Engine runs campaigns: it gathers the world, calls Step, and carries out the actions.
 type Engine struct {
-	db      *sql.DB
-	tel     *telemetry.DB
-	clock   *simclock.Clock
-	targets map[string]Target
-	out     io.Writer
-	holder  string
+	db            *sql.DB
+	tel           *telemetry.DB
+	clock         *simclock.Clock
+	targets       map[string]Target
+	vendorTargets map[string]VendorTarget
+	out           io.Writer
+	holder        string
 }
 
 // NewEngine opens the campaign tables in keyrot's state database. It refuses to work on
 // rotations that were started on a different clock (a reset world): their tickets, keys and
 // telemetry belong to a world that no longer exists.
 func NewEngine(ctx context.Context, db *sql.DB, clock *simclock.Clock, targets []Target, out io.Writer) (*Engine, error) {
-	if _, err := db.ExecContext(ctx, schema); err != nil {
+	if _, err := db.ExecContext(ctx, schema+outboundSchema); err != nil {
 		return nil, fmt.Errorf("campaign schema: %w", err)
 	}
 	tel, err := telemetry.Open(db)
@@ -86,7 +87,7 @@ func NewEngine(ctx context.Context, db *sql.DB, clock *simclock.Clock, targets [
 		return nil, err
 	}
 	host, _ := os.Hostname()
-	e := &Engine{db: db, tel: tel, clock: clock, targets: map[string]Target{}, out: out, holder: fmt.Sprintf("%s/%d", host, os.Getpid())}
+	e := &Engine{db: db, tel: tel, clock: clock, targets: map[string]Target{}, vendorTargets: map[string]VendorTarget{}, out: out, holder: fmt.Sprintf("%s/%d", host, os.Getpid())}
 	for _, t := range targets {
 		e.targets[t.Name] = t
 	}
@@ -115,9 +116,13 @@ func (e *Engine) checkClock(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if len(active) > 0 {
-			return fmt.Errorf("the world's clock changed (it was reset) but %d rotation(s) from the previous run are still open; "+
-				"their tickets and keys no longer exist. Remove keyrot's state directory to start over", len(active))
+		out, err := e.OutRotations(ctx, false)
+		if err != nil {
+			return err
+		}
+		if n := len(active) + len(out); n > 0 {
+			return fmt.Errorf("the world's clock changed (it was reset) but %d key change(s) from the previous run are still open; "+
+				"their tickets and keys no longer exist. Remove keyrot's state directory to start over", n)
 		}
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return err
@@ -269,13 +274,14 @@ func (e *Engine) Start(ctx context.Context, gateway string, accounts []string, r
 	return out, nil
 }
 
-// Reconcile looks at the world once and moves every open rotation forward.
+// Reconcile looks at the world once and moves every open key change forward: partners' keys on
+// our gateways (inbound), then ours on vendors' servers (outbound).
 func (e *Engine) Reconcile(ctx context.Context) error {
 	active, err := e.Rotations(ctx, false)
 	if err != nil {
 		return err
 	}
-	var errs []error
+	errs := []error{e.reconcileOut(ctx)}
 	for _, name := range sortedKeys(e.targets) {
 		t := e.targets[name]
 		var mine []Rotation

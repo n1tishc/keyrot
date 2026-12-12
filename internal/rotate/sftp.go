@@ -5,11 +5,14 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/rsa"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -233,6 +236,9 @@ type FileKeys struct {
 	KeysDir  string
 	Endpoint string
 	Now      func() time.Time
+	// Type of key Generate makes: "" or "ed25519" (default), or "rsa-<bits>" for a vendor that
+	// accepts only RSA (never below the policy minimum: the caller checks).
+	Type string
 }
 
 func (k FileKeys) link() string { return filepath.Join(k.KeysDir, k.Endpoint+".current") }
@@ -242,15 +248,33 @@ func (k FileKeys) Current() (ssh.Signer, string, error) {
 	return sshx.LoadSigner(k.link())
 }
 
-// Generate creates a new ed25519 key (never overwriting an existing file).
+// Generate creates a new key of k.Type (default ed25519), never overwriting an existing file.
 func (k FileKeys) Generate(comment string) (ssh.Signer, string, error) {
 	now := time.Now
 	if k.Now != nil {
 		now = k.Now
 	}
-	_, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		return nil, "", err
+	var priv any
+	prefix := "id_ed25519"
+	switch {
+	case k.Type == "" || k.Type == "ed25519":
+		_, p, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			return nil, "", err
+		}
+		priv = p
+	case strings.HasPrefix(k.Type, "rsa-"):
+		bits, err := strconv.Atoi(strings.TrimPrefix(k.Type, "rsa-"))
+		if err != nil || bits < 2048 || bits > 16384 {
+			return nil, "", fmt.Errorf("key type %q: want rsa-<bits>", k.Type)
+		}
+		p, err := rsa.GenerateKey(rand.Reader, bits)
+		if err != nil {
+			return nil, "", err
+		}
+		priv, prefix = p, "id_rsa"
+	default:
+		return nil, "", fmt.Errorf("unknown key type %q (ed25519, rsa-<bits>)", k.Type)
 	}
 	block, err := ssh.MarshalPrivateKey(priv, comment)
 	if err != nil {
@@ -266,7 +290,7 @@ func (k FileKeys) Generate(comment string) (ssh.Signer, string, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, "", err
 	}
-	path := filepath.Join(dir, fmt.Sprintf("id_ed25519_%s_%x", now().UTC().Format("20060102T150405Z"), suffix))
+	path := filepath.Join(dir, fmt.Sprintf("%s_%s_%x", prefix, now().UTC().Format("20060102T150405Z"), suffix))
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return nil, "", err

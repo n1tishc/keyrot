@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -125,6 +126,10 @@ func egressTransfer(ctx context.Context, cfg egressConfig, v Vendor, now time.Ti
 		return t
 	}
 	link := filepath.Join(cfg.keysDir, v.Name+".current")
+	// Docker Desktop's file sharing (macOS) keeps serving the OLD target of a symlink that was
+	// replaced by rename on the host, until the directory is listed again: a live run kept our
+	// jobs on the old key for days after keyrot's cutover. Listing first sees the host's change.
+	_, _ = os.ReadDir(cfg.keysDir)
 	signer, path, err := sshx.LoadSigner(link)
 	if err != nil {
 		return fail(err)
