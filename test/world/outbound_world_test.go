@@ -59,6 +59,7 @@ func TestOurJobsReachEveryVendor(t *testing.T) {
 // TestVendorEndpointsAreVendorManaged: keyrot audits our keys on the vendors from its own key
 // store (no access to the vendors' key lists), and refuses to rotate them itself.
 func TestVendorEndpointsAreVendorManaged(t *testing.T) {
+	reseed(t) // the seeded keys: after a campaign every key is fresh and audit finds nothing
 	out, code := keyrot(t, "audit", "--json")
 	if code != 2 {
 		t.Fatalf("audit exit %d (want 2: seeded violations)\n%s", code, out)

@@ -46,10 +46,13 @@ func TestCampaignCobalt(t *testing.T) {
 		t.Fatalf("run exited %d", code)
 	}
 	js, _ := keyrot(t, "campaign", "status", "--all", "--json")
-	var rs []campaign.Rotation
-	if err := json.Unmarshal([]byte(js), &rs); err != nil || len(rs) != 1 {
+	var st struct {
+		Inbound []campaign.Rotation `json:"inbound"`
+	}
+	if err := json.Unmarshal([]byte(js), &st); err != nil || len(st.Inbound) != 1 {
 		t.Fatalf("status: %v\n%s", err, js)
 	}
+	rs := st.Inbound
 	r := rs[0]
 	if r.State != campaign.Done {
 		t.Fatalf("state %s: %s", r.State, r.Note)

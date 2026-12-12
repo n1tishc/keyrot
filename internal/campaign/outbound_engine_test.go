@@ -214,4 +214,12 @@ func TestOutboundEngineJobsFailThenBlocked(t *testing.T) {
 		t.Fatal(err)
 	}
 	vs2["corvid"].blocked = false
+	vs2["corvid"].set(rot2.OldFP, rot2.NewFP)
+	if err := e2.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	outs, _ = e2.OutRotations(ctx, false)
+	if vs2["corvid"].logins != 3 || outs[0].State != OutProving || outs[0].Halted != "" {
+		t.Fatalf("after resume: %d logins, %s %q: want the proof redone (new + old) and a cutover", vs2["corvid"].logins, outs[0].State, outs[0].Halted)
+	}
 }

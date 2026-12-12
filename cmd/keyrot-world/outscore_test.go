@@ -53,3 +53,34 @@ func TestScoreVendors(t *testing.T) {
 		t.Error("private key on the desk not flagged")
 	}
 }
+
+// TestVendorCausedFailures: the vendor replaced our key; one job ran before our cutover.
+func TestVendorCausedFailures(t *testing.T) {
+	t0 := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	at := func(h float64) time.Time { return t0.Add(time.Duration(h * float64(time.Hour))) }
+	tk := desk.Ticket{ID: "TKT-1", Account: "atlas", Kind: desk.KindOurKey, Created: at(0),
+		Comments: []desk.Comment{{At: at(10), Author: desk.VendorUser("atlas"), Action: desk.ActionKeyAdded}}}
+	fail := func(h float64, fp string) outlog.Transfer {
+		return outlog.Transfer{SimTime: at(h), Endpoint: "atlas", Fingerprint: fp, ErrorKind: "AUTH_FAILED", Error: "unable to authenticate"}
+	}
+	okT := func(h float64, fp string) outlog.Transfer {
+		return outlog.Transfer{SimTime: at(h), Endpoint: "atlas", Fingerprint: fp, OK: true}
+	}
+	vf := vendorFacts{Vendor: Vendor{Name: "atlas"}}
+	for name, c := range map[string]struct {
+		trs  []outlog.Transfer
+		want int
+	}{
+		"one job before our cutover":        {[]outlog.Transfer{okT(6, "OLD"), fail(10.2, "OLD"), okT(11, "NEW")}, 1},
+		"we were slow (3 failures)":         {[]outlog.Transfer{okT(6, "OLD"), fail(10.2, "OLD"), fail(11, "OLD"), fail(12, "OLD"), okT(13, "NEW")}, 0},
+		"failed before the vendor's change": {[]outlog.Transfer{fail(9, "OLD"), okT(11, "NEW")}, 0},
+		"still failing":                     {[]outlog.Transfer{okT(6, "OLD"), fail(10.2, "OLD")}, 0},
+		"the new key failed":                {[]outlog.Transfer{okT(6, "OLD"), fail(10.2, "NEW"), okT(11, "OLD")}, 0}, // our new key failing is ours
+		"not an auth failure":               {[]outlog.Transfer{okT(6, "OLD"), {SimTime: at(10.2), Fingerprint: "OLD", ErrorKind: "ERROR"}, okT(11, "NEW")}, 0},
+	} {
+		vf.Transfers = c.trs
+		if got := vendorCaused(vf, []desk.Ticket{tk}); got != c.want {
+			t.Errorf("%s: %d, want %d", name, got, c.want)
+		}
+	}
+}

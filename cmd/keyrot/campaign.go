@@ -351,9 +351,6 @@ func newCampaignStatusCmd(g *globalOpts) *cobra.Command {
 			if asJSON {
 				enc := json.NewEncoder(w)
 				enc.SetIndent("", "  ")
-				if len(outs) == 0 {
-					return enc.Encode(rs) // unchanged for inbound-only inventories
-				}
 				return enc.Encode(struct {
 					Inbound  []campaign.Rotation    `json:"inbound"`
 					Outbound []campaign.OutRotation `json:"outbound"`

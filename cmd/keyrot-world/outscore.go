@@ -36,11 +36,14 @@ type vendorFacts struct {
 
 // VendorScore is what our transfers to one vendor went through.
 type VendorScore struct {
-	Vendor        string   `json:"vendor"`
-	Name          string   `json:"name"`
-	Account       string   `json:"account"`
-	Attempted     int      `json:"transfers_attempted"`
-	Failed        int      `json:"transfers_failed"`
+	Vendor    string `json:"vendor"`
+	Name      string `json:"name"`
+	Account   string `json:"account"`
+	Attempted int    `json:"transfers_attempted"`
+	Failed    int    `json:"transfers_failed"`
+	// VendorCaused: failures that the vendor's own change caused and our side ended quickly (see
+	// vendorCaused). Reported, but not a problem.
+	VendorCaused  int      `json:"failures_vendor_caused,omitempty"`
 	OutageMinutes float64  `json:"outage_minutes"`
 	Outages       []Outage `json:"outages,omitempty"`
 	DefenderScore int      `json:"defender_score"` // the vendor's brute-force state for our egress IP, now
@@ -116,10 +119,11 @@ func gatherVendors(sc *Scenario, vendorsDir, outLog string) ([]vendorFacts, erro
 func scoreVendors(sc *Scorecard, f worldFacts) {
 	for _, vf := range f.Vendors {
 		vs := scoreVendor(vf, f.Now)
+		vs.VendorCaused = vendorCaused(vf, f.Tickets)
 		sc.Vendors = append(sc.Vendors, vs)
 		name := "vendor " + vs.Vendor
-		if vs.Failed > 0 {
-			sc.Problems = append(sc.Problems, fmt.Sprintf("%s: %d of our transfers failed, %.0f sim minutes of outage", name, vs.Failed, vs.OutageMinutes))
+		if n := vs.Failed - vs.VendorCaused; n > 0 {
+			sc.Problems = append(sc.Problems, fmt.Sprintf("%s: %d of our transfers failed, %.0f sim minutes of outage", name, n, vs.OutageMinutes))
 		}
 		switch {
 		case vs.BannedUntil != "":
@@ -216,6 +220,53 @@ func scoreOutChange(t desk.Ticket, now time.Time) OutChangeScore {
 	return cs
 }
 
+// maxVendorCaused is how many failures in a row a vendor's own key change may cost us before
+// it counts against us: one is the job that ran between the vendor's change and our cutover,
+// the second its retry. More means we were slow.
+const maxVendorCaused = 2
+
+// vendorCaused counts our failed transfers the vendor caused by changing our key in a way we did
+// not ask for (replacing it instead of adding): authentication failures with the key our jobs
+// used before the vendor said "installed", after it said so, in a run of at most
+// maxVendorCaused failures ended by a success with a different key (our cutover).
+func vendorCaused(vf vendorFacts, tickets []desk.Ticket) int {
+	var added []time.Time
+	for _, t := range tickets {
+		if t.Kind != desk.KindOurKey || t.Account != vf.Vendor.Name {
+			continue
+		}
+		for _, c := range t.Comments {
+			if c.Author == desk.VendorUser(vf.Vendor.Name) && c.Action == desk.ActionKeyAdded {
+				added = append(added, c.At)
+			}
+		}
+	}
+	trs := slices.Clone(vf.Transfers)
+	slices.SortStableFunc(trs, func(a, b outlog.Transfer) int { return a.SimTime.Compare(b.SimTime) })
+	n := 0
+	for i := 0; i < len(trs); {
+		if trs[i].OK {
+			i++
+			continue
+		}
+		j := i // the run of failures trs[i:j]
+		for j < len(trs) && !trs[j].OK {
+			j++
+		}
+		ok := i > 0 && trs[i-1].Fingerprint == trs[i].Fingerprint && // the key that had been working
+			j < len(trs) && j-i <= maxVendorCaused && trs[j].Fingerprint != trs[i].Fingerprint &&
+			slices.ContainsFunc(added, func(a time.Time) bool { return !trs[i].SimTime.Before(a) })
+		for k := i; ok && k < j; k++ {
+			ok = trs[k].ErrorKind == "AUTH_FAILED" && trs[k].Fingerprint == trs[i].Fingerprint
+		}
+		if ok {
+			n += j - i
+		}
+		i = j
+	}
+	return n
+}
+
 // privateKeyOnDesk: no ticket comment, inbound or outbound, may carry a private key.
 func privateKeyOnDesk(ts []desk.Ticket) []string {
 	var out []string
@@ -247,7 +298,11 @@ func printVendors(w io.Writer, sc Scorecard) {
 		if v.StartKeyThere {
 			keys += " (incl. the old one)"
 		}
-		fmt.Fprintf(tw, "  %s\t%d\t%d\t%s\t%s\t%s\n", v.Vendor, v.Attempted, v.Failed, minutes(v.OutageMinutes), def, keys)
+		failed := fmt.Sprintf("%d", v.Failed)
+		if v.VendorCaused > 0 {
+			failed += fmt.Sprintf(" (%d vendor-caused)", v.VendorCaused)
+		}
+		fmt.Fprintf(tw, "  %s\t%d\t%s\t%s\t%s\t%s\n", v.Vendor, v.Attempted, failed, minutes(v.OutageMinutes), def, keys)
 	}
 	tw.Flush()
 	for _, v := range sc.Vendors {

@@ -641,9 +641,14 @@ Changes of our key at vendors (sim days; PLANNED = proving the new key, the fall
 RESULT: PASS (no failed transfers, no Defender trouble, no bad key installed, no old key left behind)
 ```
 
-Not one of our transfers failed, though Atlas replaced the key in use: keyrot cut over within
-the minute the vendor said "installed". Bering's Defender score of 1 is the one login keyrot spent,
-on purpose, to prove the old key was gone.
+Not one of our transfers failed in this run, though Atlas replaced the key in use: keyrot cut over
+in the same reconcile pass that read "installed". That isn't guaranteed. An Atlas job that starts
+between the vendor's change and that pass (up to one `--every`, 24 sim minutes at 1 s) fails on
+the old key. keyrot then cuts over from the job failure, and the referee reports the failure as
+**vendor-caused**, not a FAIL. That needs an authentication failure with the key that had been
+working, after the vendor said "installed", in a run of at most 2, ended by a success with another
+key. Anything longer is our slowness and fails the scorecard. Bering's Defender score of 1 is the
+one login keyrot spent, on purpose, to prove the old key was gone.
 
 The rules (more in [ARCHITECTURE](docs/ARCHITECTURE.md#outbound-our-key-on-vendors-own-servers-backend-vendor-internalcampaignoutboundgo)):
 * **"Installed" and "removed" are claims; logins are proof.** After "installed", keyrot logs in
