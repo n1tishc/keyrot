@@ -507,7 +507,7 @@ side. It reads each partner's own transfer log and key files, the ticket desk, a
 its admins see it (their own login, not keyrot's API key). It never opens keyrot's state.
 
 ```bash
-make world-score                           # or: ./bin/keyrot-world score [--json] [--account cobalt]
+make world-score                           # or: ./bin/keyrot-world score [--json] [--account cobalt] [--vendor atlas]
 ```
 
 A real run with every partner, 11 sim days in: keyrot drove all five changes, and a person
@@ -534,7 +534,7 @@ Key changes (sim days; PLANNED = notice period + proving the old key unused + wa
   echo      TKT-0005  waiting_on_partner  11.1  9.8         0.0    1.3      0/0/0                             still authorized (both keys for 2.3d)
   fjord     TKT-0003  waiting_on_edt      11.1  8.6         0.0    2.6      0/0/0                             still authorized (both keys for 9.6d)
 
-RESULT: PASS (no failed transfers, no Defender entries for partner IPs, no bad key installed, no old key left behind)
+RESULT: PASS (no failed transfers, no Defender trouble, no bad key installed, no old key left behind)
 ```
 
 Delta's key arrived wrapped over two lines and was rejected (1/1/0). Borealis is in its year-end
@@ -574,6 +574,101 @@ What it checks, and the traps in each:
 
 It exits 2 on FAIL, so scripts and CI can assert on it. `make test-campaign` runs it after the
 Cobalt change, for Cobalt and then for every partner.
+
+## Outbound: our key on vendors' own servers (`campaign start --endpoint`)
+
+The other direction. We send files to vendors that run their own MFT servers. We own the private
+key, but only the vendor's admins can change the keys on our account, so `keyrot rotate` refuses
+these endpoints (`backend: vendor`) and a campaign asks the vendor by ticket. keyrot proves every
+step with logins of its own, through the same egress IP as our scheduled jobs.
+
+The world has three vendors, each on its own SFTPGo, each with its own support team (a bot that
+answers in its office hours) and its own habits:
+
+| Vendor | Our account | Habit |
+|---|---|---|
+| Corvid Logistics | `acme` | Adds the key next to ours, removes the old one when asked. |
+| Atlas Payments | `acme` | **Replaces** our key instead of adding it. Our jobs on the old key start failing at once, and 5 failures ban our IP. |
+| Bering Customs Brokers | `acme-edi` | Accepts only RSA of at least 4096 bits. Promises to remove the old key "in the next maintenance window" and does it only when escalated. |
+
+Our side is the `egress` container (172.30.0.30, the only IP each vendor accepts us from). It runs
+our scheduled transfers with whatever key `<vendor>.current` points at, logs each one to
+`world/.state/outbound/transfers.jsonl`, and forwards 127.0.0.1:2501-2503 to the vendors for
+keyrot's own logins.
+
+```bash
+./bin/keyrot -i world/inventory.yaml scan --all     # our key still logs in (we can't list the vendor's keys)
+./bin/keyrot -i world/inventory.yaml audit          # our keys' age and size, from our own key store
+./bin/keyrot -i world/inventory.yaml campaign start --endpoint atlas,bering,corvid --reason "audit: key too old"
+./bin/keyrot -i world/inventory.yaml campaign run --every 1s
+make test-outbound                                   # the same, as a test (~16 real minutes)
+```
+
+What keyrot did in a live run (abridged from `campaign run`). That run used the default vendor
+timings (reminder after 3 silent days, escalation after 7). `world/inventory.yaml` now gives
+vendors 2 and 4 days, so in `make test-outbound` Bering is escalated on 25 December and removes
+the key the next working day, 28 December.
+
+```
+[sim 2026-12-12 Sat 22:16] vendor/corvid: our new key SHA256:ASKkTwwK… logs in and moves a file
+[sim 2026-12-12 Sat 22:16] vendor/corvid: cutover: our jobs now use SHA256:ASKkTwwK…; the old key still works as a fallback
+[sim 2026-12-13 Sun 22:33] vendor/corvid: new key proven in production; asked the vendor to remove the old key SHA256:ObIgciI9…
+[sim 2026-12-14 Mon 00:35] vendor/corvid: the vendor now REJECTS our old key SHA256:ObIgciI9…
+[sim 2026-12-14 Mon 08:15] vendor/bering: vendor accepts only RSA-4096 (our policy minimum is RSA-3072): deleting the refused key SHA256:je+HBLmz…, generating an RSA-4096 key
+[sim 2026-12-14 Mon 15:14] vendor/atlas: our new key SHA256:fiN6Udn3… logs in and moves a file
+[sim 2026-12-14 Mon 15:14] vendor/atlas: the vendor now REJECTS our old key SHA256:qeLocPY5…
+[sim 2026-12-14 Mon 15:14] vendor/atlas: CUTOVER (old key already refused by the vendor): our jobs now use SHA256:fiN6Udn3…
+[sim 2026-12-21 Mon 08:23] vendor/bering: vendor says: Noted: we will remove the old key in our next maintenance window.
+[sim 2026-12-28 Mon 08:30] vendor/bering: escalated (silent 7 days)
+[sim 2026-12-29 Tue 08:42] vendor/bering: the vendor now REJECTS our old key SHA256:jOWf3E14…
+```
+
+And the referee's verdict (`keyrot-world score --vendor atlas,bering,corvid`):
+
+```
+What our transfers to the vendors went through (our MFT's log; each vendor's server as its admins see it)
+  VENDOR  TRANSFERS  FAILED  OUTAGE  DEFENDER (our egress IP)  KEYS ON OUR ACCOUNT
+  atlas   75         0       0       -                         1
+  bering  38         0       0       score 1 of 5              1
+  corvid  112        0       0       -                         1
+
+Changes of our key at vendors (sim days; PLANNED = proving the new key, the fallback period, confirming removal)
+  VENDOR  TICKET    STATUS    DAYS  ON VENDOR  ON US  PLANNED  KEYS sent/refused  REMINDERS/ESCALATIONS
+  atlas   TKT-0001  resolved  2.0   1.8        0.0    0.2      1/0                0/0
+  bering  TKT-0002  resolved  16.6  15.5       0.0    1.0      2/1                2/1
+  corvid  TKT-0003  resolved  1.2   0.2        0.0    1.0      1/0                0/0
+
+RESULT: PASS (no failed transfers, no Defender trouble, no bad key installed, no old key left behind)
+```
+
+Not one of our transfers failed, though Atlas replaced the key in use: keyrot cut over within
+the minute the vendor said "installed". Bering's Defender score of 1 is the one login keyrot spent,
+on purpose, to prove the old key was gone.
+
+The rules (more in [ARCHITECTURE](docs/ARCHITECTURE.md#outbound-our-key-on-vendors-own-servers-backend-vendor-internalcampaignoutboundgo)):
+* **"Installed" and "removed" are claims; logins are proof.** After "installed", keyrot logs in
+  with the new key and moves a file, then checks whether the old key still logs in. If it doesn't,
+  the vendor replaced it: keyrot cuts over at once and tells the vendor. "Removed" is proven by one
+  refused login.
+* **A probe budget.** We can't see the vendor's brute-force counter, so keyrot counts its own
+  failed logins (kept per vendor across key changes) plus our jobs' failures, and won't probe when
+  `failure_budget` is spent within `failure_window_days`.
+* **A cut handshake halts everything.** That is what a banned IP looks like, so keyrot stops and a
+  person takes over (`keyrot campaign resume --endpoint NAME "why"`).
+* **Our jobs fail on the old key: cut over without a probe.** It can't make anything worse, and the
+  next job proves the new key.
+* **The fallback stays** until a production transfer used the new key and `verify_hours` passed;
+  if a job fails with the new key, the pointer goes back to the old one.
+* **Our MFT must follow the cutover.** A job that starts after the cutover with the old key halts
+  the change. Real MFTs often load keys into their own store and need a reload. The world hit this
+  for real: Docker Desktop's file sharing kept showing the egress the old target of the replaced
+  symlink, so our jobs kept using the old key for days until the egress was fixed to re-list the
+  directory first.
+* **Key type within policy.** Bering's refusal is prose. keyrot reads "RSA … 4096 bits" from it,
+  checks 4096 against `min_rsa_bits`, deletes the refused key and sends an RSA-4096 one. A request
+  it can't read, or one weaker than policy, goes to a person.
+* **No private key ever goes on the desk.** The engine refuses to post anything containing
+  `PRIVATE KEY`, and the referee checks every comment on every ticket.
 
 ## Sizing the programme: `keyrot simulate`
 
@@ -796,7 +891,7 @@ would otherwise resurrect revoked keys.
 - [x] Slice 11 – partner bots (own containers, IPs, keys and schedules; office hours, freezes, human mistakes), ticket desk, scaled sim clock, Defender bans visible per partner
 - [x] Slice 12 – inbound key-change campaigns: ticket → validate → add next to the old key → switch seen in the logs → notice → remove only provably-unused keys → verify / roll back
 - [x] Slice 13 – scorecard: an independent referee grades each change from the partners' side (failed transfers, outages, Defender, bad keys, waiting on partner / us / planned)
-- [ ] Slice 14 – outbound to vendors that run their own MFT (keys changed only through tickets)
+- [x] Slice 14 – outbound to vendors that run their own MFT: keys changed only through tickets, every step proven by our own logins from our egress IP, a probe budget, vendor habits (replaces the key, RSA-only, promises removal); the referee scores it
 - [ ] AS2 signing-certificate rotation: designed (trading partner trusts old + new via OpenAS2's
       `x509_alias_fallback` during the overlap, verified by a signed MDN) but not built. It needs an
       OpenAS2 partner image built from source, which hasn't been set up yet.

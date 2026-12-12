@@ -371,6 +371,66 @@ The Defender column is a snapshot: the API shows current entries only, and an ex
 nothing. Failed transfers are the lasting record. The command exits 2 on FAIL, which is what
 `TestCampaignCobalt` asserts on and what scenario runs (Slice 15) will assert on.
 
+## Outbound: our key on vendors' own servers (`backend: vendor`, `internal/campaign/outbound.go`)
+
+The mirror image of inbound. We own the private key; the vendor's admins own the key store on
+their server, and keyrot can only ask them by ticket. keyrot can't see the vendor's key list, its
+logs or its brute-force counter. What it has: its own key store (`keys_dir`, `<vendor>.current`
+is what our scheduled jobs use), our MFT's outbound transfer log, the desk, and logins of its own.
+
+```
+AWAITING_ADD ──key_added──▶ VERIFYING_NEW ──new key moves a file, old still logs in──▶ PROVING
+  │ key_rejected "RSA-4096 only": new RSA key (never below policy)     cutover: pointer moved │
+  │ silent: reminder → escalation → STUCK          a production transfer used the new key, │
+  │ our jobs fail on the old key: cut over at once        then the fallback period is over ▼
+  └─ vendor REPLACED our key (old refused): cut over, tell them ──▶ DONE ◀── AWAITING_REMOVAL
+                                                           old key refused at login  (remove_key, nudges)
+```
+
+* **Prove, don't trust.** "Installed" on the ticket starts a proof: a login with the new key that
+  moves a file, and a login with the old key to learn whether the vendor added (both work) or
+  replaced (old refused). "Removed" is proven by one login the vendor refuses. While waiting for
+  removal, keyrot checks once a sim day whether the old key still logs in: free while it does, and
+  the one refusal that ends it is the proof.
+* **Same IP as production.** The vendor allow-lists one IP, our egress. keyrot's logins go through
+  it (forwarders on 127.0.0.1:2501-2503), so the vendor sees one customer, and keyrot's failures
+  and our jobs' failures add up on the same Defender counter, which is why both count against one
+  budget.
+* **A probe budget, because the counter is invisible.** Each failed login (ours, or our jobs')
+  scores against our IP; five points is a ban for all our transfers. keyrot keeps every login it
+  made in SQLite (`outbound_probes`, per vendor, across key changes), adds our jobs' failures from
+  the transfer log, and won't probe when the window (`failure_window_days`) already holds
+  `failure_budget` failures. It waits for them to age out instead.
+* **Stop at the first sign of a block.** A login that fails other than by authentication (a cut
+  handshake: that is what a banned IP looks like) halts the change. keyrot never retries; a
+  person deals with the vendor and runs `keyrot campaign resume`.
+* **Cutover is a pointer move**, the same atomic symlink swap as `keyrot rotate`, and the fallback
+  stays: the old key is asked to be removed only after a production transfer used the new one and
+  `verify_hours` have passed. If a job fails with the new key and the old one still works, the
+  pointer goes back.
+* **Emergency path without a probe.** If our jobs fail authentication with the old key after we
+  sent the new one, the vendor has replaced it. Moving the pointer can't make that worse, so keyrot
+  does it without spending a login, and the next job proves the new key.
+* **Our MFT must pick up the change.** A job that starts after the cutover but still uses the
+  old key halts the change. Many MFTs load keys into their own store and need a reload. The world
+  hit a version of this: Docker Desktop's file sharing kept serving the old target of the
+  replaced symlink until the directory was listed again.
+* **Key types are negotiated within policy.** A refusal is prose. keyrot reads an RSA size from
+  it conservatively. If the size is allowed (at least `min_rsa_bits`) it deletes the refused key
+  and makes an RSA key; anything else (unreadable, weaker than policy) goes to a person.
+* **Crash safety.** The new key is generated and saved before the ticket that carries its public
+  half is opened. A probe's result is recorded before the next step reads it, so a replay never
+  probes twice. The `remove_key` comment names only the old fingerprint, because a vendor's admin
+  (or script) that acts on the first fingerprint it sees must not be able to pick the key we now
+  depend on.
+* **Keyed by endpoint.** Two vendors may know us by the same account name (`acme`); rotation IDs,
+  tickets (`kind: our_key`, account = the vendor's name on the desk) and the one-open-change index
+  are per endpoint.
+
+The referee scores the outbound side from our MFT's log (failed transfers and outages), each
+vendor's server through that vendor's own admin login (the keys on our account, its Defender entry
+for our egress IP), and the `our_key` tickets (waiting on vendor, on us, planned).
+
 ## Threat model (brief)
 
 | Threat | Mitigation in keyrot |

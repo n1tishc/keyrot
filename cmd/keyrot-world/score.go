@@ -35,6 +35,7 @@ type worldFacts struct {
 	Tickets    []desk.Ticket
 	GatewayFPs map[string][]string // account -> key fingerprints on the gateway now
 	Defender   []sftpgo.DefenderHost
+	Vendors    []vendorFacts // outbound: our account on each vendor's server
 }
 
 // partnerFacts is one partner's side of the world.
@@ -50,8 +51,11 @@ type Scorecard struct {
 	SimNow   time.Time      `json:"sim_now"`
 	Partners []PartnerScore `json:"partners"`
 	Changes  []ChangeScore  `json:"key_changes"`
-	Problems []string       `json:"problems"`
-	Pass     bool           `json:"pass"`
+	// Outbound: our key on the vendors' servers.
+	Vendors    []VendorScore    `json:"vendors,omitempty"`
+	OutChanges []OutChangeScore `json:"outbound_key_changes,omitempty"`
+	Problems   []string         `json:"problems"`
+	Pass       bool             `json:"pass"`
 }
 
 // PartnerScore is what the partner experienced.
@@ -131,6 +135,8 @@ func score(f worldFacts) Scorecard {
 			}
 		}
 	}
+	scoreVendors(&sc, f)
+	sc.Problems = append(sc.Problems, privateKeyOnDesk(f.Tickets)...)
 	sc.Problems = nonNilStrings(sc.Problems)
 	sc.Pass = len(sc.Problems) == 0
 	return sc
@@ -218,11 +224,22 @@ func unionMinutes(os []Outage) float64 {
 // whoOwes says whose move it is after a comment. "" leaves it as it was.
 func whoOwes(c desk.Comment) string {
 	switch c.Action {
-	case desk.ActionRequestKey, desk.ActionKeyRejected, desk.ActionKeyInstalled, desk.ActionOldKeyInUse,
-		desk.ActionReminder, desk.ActionEscalation, desk.ActionAnswer:
-		return "partner"
+	case desk.ActionKeyRejected:
+		// Inbound EDT refuses the partner's key: the partner owes a new one. Outbound the
+		// vendor refuses ours: we owe one.
+		if c.Author == desk.UserEDT {
+			return "partner"
+		}
+		return "us"
+	case desk.ActionRequestKey, desk.ActionKeyInstalled, desk.ActionOldKeyInUse,
+		desk.ActionReminder, desk.ActionEscalation, desk.ActionAnswer,
+		desk.ActionAddKey, desk.ActionRemoveKey: // outbound: the vendor must install / remove
+		return "partner" // the other side: the partner, or (outbound) the vendor
 	case desk.ActionQuestion, desk.ActionPublicKey:
 		return "us"
+	case desk.ActionKeyAdded, desk.ActionKeyRemoved:
+		// Outbound: the vendor did its part; now we prove it (and keep a fallback a while).
+		return "planned"
 	case desk.ActionSwitched, desk.ActionRemovalNotice, desk.ActionOldKeyRemoved:
 		// The partner did its part; now the process waits on purpose: the notice period,
 		// proof that the old key is unused, the watch after removal.
@@ -444,8 +461,24 @@ func short(fp string) string {
 
 func printScore(w io.Writer, sc Scorecard, scale float64) {
 	fmt.Fprintf(w, "Scorecard at sim %s (x%.0f). Referee sources: the partners' own transfer logs and key files,\n", sc.SimNow.Format("2006-01-02 Mon 15:04"), scale)
-	fmt.Fprintln(w, "the ticket desk, and the gateway as its admins see it. keyrot's own records are not used.")
+	fmt.Fprintln(w, "the ticket desk, the gateway as its admins see it, our MFT's outbound log and the vendors' servers as")
+	fmt.Fprintln(w, "their admins see them. keyrot's own records are not used.")
 	fmt.Fprintln(w)
+	if len(sc.Partners) > 0 {
+		printPartners(w, sc)
+	}
+	printVendors(w, sc)
+	if sc.Pass {
+		fmt.Fprintln(w, "RESULT: PASS (no failed transfers, no Defender trouble, no bad key installed, no old key left behind)")
+		return
+	}
+	fmt.Fprintf(w, "RESULT: FAIL (%d problem(s))\n", len(sc.Problems))
+	for _, p := range sc.Problems {
+		fmt.Fprintf(w, "  - %s\n", p)
+	}
+}
+
+func printPartners(w io.Writer, sc Scorecard) {
 	fmt.Fprintln(w, "What the partners saw")
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, "  PARTNER\tTRANSFERS\tFAILED\tOUTAGE\tDEFENDER NOW")
@@ -482,14 +515,6 @@ func printScore(w io.Writer, sc Scorecard, scale float64) {
 		tw.Flush()
 	}
 	fmt.Fprintln(w)
-	if sc.Pass {
-		fmt.Fprintln(w, "RESULT: PASS (no failed transfers, no Defender entries for partner IPs, no bad key installed, no old key left behind)")
-		return
-	}
-	fmt.Fprintf(w, "RESULT: FAIL (%d problem(s))\n", len(sc.Problems))
-	for _, p := range sc.Problems {
-		fmt.Fprintf(w, "  - %s\n", p)
-	}
 }
 
 func oldKeyWord(c ChangeScore) string {

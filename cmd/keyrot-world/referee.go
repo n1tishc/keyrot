@@ -28,6 +28,9 @@ type refereeConfig struct {
 	stateDir   string // holds the admin password
 	minRSABits int
 	accounts   []string // only these partners (default: all)
+	vendorsDir string   // the vendors' side: each vendor's own admin password
+	outLog     string   // our MFT's outbound transfer log
+	vendors    []string // only these vendors (default: all; none when only --account is given)
 }
 
 // gather collects the facts. The gateway is asked as its administrators would ask it.
@@ -43,7 +46,7 @@ func gather(cfg refereeConfig) (worldFacts, error) {
 	}
 	f.Now, f.Scale, f.MinRSABits = clock.Now(), clock.Scale, cfg.minRSABits
 	for _, p := range sc.Partners {
-		if len(cfg.accounts) > 0 && !containsStr(cfg.accounts, p.Account) {
+		if (len(cfg.accounts) > 0 && !containsStr(cfg.accounts, p.Account)) || (len(cfg.vendors) > 0 && len(cfg.accounts) == 0) {
 			continue
 		}
 		pf, err := readPartner(p, filepath.Join(cfg.partners, p.Account))
@@ -54,6 +57,17 @@ func gather(cfg refereeConfig) (worldFacts, error) {
 	}
 	if f.Tickets, err = readDesk(cfg.deskStore); err != nil {
 		return f, err
+	}
+	if cfg.vendorsDir != "" && (len(cfg.accounts) == 0 || len(cfg.vendors) > 0) {
+		vs, err := gatherVendors(sc, cfg.vendorsDir, cfg.outLog)
+		if err != nil {
+			return f, err
+		}
+		for _, v := range vs {
+			if len(cfg.vendors) == 0 || containsStr(cfg.vendors, v.Vendor.Name) {
+				f.Vendors = append(f.Vendors, v)
+			}
+		}
 	}
 	pw, err := os.ReadFile(filepath.Join(cfg.stateDir, "gateway-admin.password"))
 	if err != nil {

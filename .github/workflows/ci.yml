@@ -169,3 +169,27 @@ jobs:
           ./bin/keyrot -i world/inventory.yaml campaign status --history || true
           ./bin/keyrot-world score || true
           docker compose -f world/docker-compose.yml logs --no-color --tail=200
+
+  world-outbound:
+    name: world (vendors' own servers, outbound)
+    runs-on: ubuntu-latest
+    needs: unit
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Start the world (our gateway, three vendors' SFTPGo, our egress) and seed it
+        run: make world-up
+
+      - name: Outbound campaign, end to end (~16 min; keyrot changes our key at three vendors; the referee scores it)
+        run: make test-outbound
+
+      - name: Logs on failure
+        if: failure()
+        run: |
+          ./bin/keyrot -i world/inventory.yaml campaign status --history || true
+          ./bin/keyrot-world score --vendor atlas,bering,corvid || true
+          docker compose -f world/docker-compose.yml logs --no-color --tail=200 vendorops egress

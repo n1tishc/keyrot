@@ -72,6 +72,10 @@ test-world: build ## Run the world tests against the running gateway (make world
 test-campaign: build ## Long world test (~10 real min): keyrot runs a whole inbound key change for Cobalt
 	KEYROT_WORLD_LONG=1 go test -tags world -count=1 -v -timeout 20m -run TestCampaign ./test/world/...
 
+.PHONY: test-outbound
+test-outbound: build ## Long world test (~16 real min): keyrot changes OUR key on three vendors' servers
+	KEYROT_WORLD_LONG=1 go test -tags world -count=1 -v -timeout 30m -run TestOutboundCampaign ./test/world/...
+
 .PHONY: world-campaign
 world-campaign: build ## Demo: reseed, start key changes (every due partner + Cobalt, Echo), drive them until Ctrl-C
 	./world/world.sh seed

@@ -113,10 +113,16 @@ func main() {
 		fs.StringVar(&cfg.stateDir, "state", "world/.state", "dir with the gateway admin password")
 		fs.IntVar(&cfg.minRSABits, "min-rsa-bits", 3072, "smallest RSA key a partner may send")
 		accounts := fs.String("account", "", "only these partners (comma-separated)")
+		fs.StringVar(&cfg.vendorsDir, "vendors", "world/.vendors", "the vendors' side (their admin passwords); \"\" = inbound only")
+		fs.StringVar(&cfg.outLog, "outbound-log", "world/.state/outbound/transfers.jsonl", "our MFT's outbound transfer log")
+		vendors := fs.String("vendor", "", "only these vendors (comma-separated)")
 		asJSON := fs.Bool("json", false, "output JSON")
 		_ = fs.Parse(os.Args[2:])
 		if *accounts != "" {
 			cfg.accounts = strings.Split(*accounts, ",")
+		}
+		if *vendors != "" {
+			cfg.vendors = strings.Split(*vendors, ",")
 		}
 		var pass bool
 		pass, err = runScore(cfg, *asJSON, os.Stdout)
