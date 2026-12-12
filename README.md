@@ -79,7 +79,8 @@ make demo      # scan -> audit -> rotate-all (while a transfer job runs) -> audi
 * **Docs**: [ARCHITECTURE](docs/ARCHITECTURE.md) (state machine, overlap, rollback, threat model) and
   [RUNBOOK](docs/RUNBOOK.md) (procedure, weekly rotation programme, vendor checklist, troubleshooting,
   and three RCAs from real failures: StrictModes, an FTPS certificate rejected during overlap, and
-  a rollback that opened an authentication gap).
+  a rollback that opened an authentication gap). [SECURETRANSPORT](docs/SECURETRANSPORT.md) maps
+  what keyrot needs from its gateway onto Axway SecureTransport, with verified and unverified items marked.
 
 ## Architecture
 
@@ -377,9 +378,11 @@ our gateway**, which changes the problem:
   gateway, and a test checks that keyrot's code never shells out to `docker`.
 
 `world/` is a separate compose project with a *real* MFT product, SFTPGo (AGPL, `drakkan/sftpgo`).
-Axway SecureTransport has no public image or trial. SFTPGo has the same concepts: accounts with
+Axway SecureTransport has no public image or trial. SFTPGo has the concepts keyrot needs: accounts with
 several login keys, an admin REST API, key-only login settings, partner IP allow-lists, and a
-brute-force **Defender** that bans IPs. Around it:
+brute-force **Defender** that bans IPs. [docs/SECURETRANSPORT.md](docs/SECURETRANSPORT.md) maps
+each one to SecureTransport and marks which have a public Axway source and which are still
+questions. The biggest open one: whether ST logs which key a login used. Around it:
 
 * **Partners that behave like partners** (`world/scenario.yaml`). One container per partner, each at its
   own fixed IP, and its gateway account accepts logins only from that IP. Its servers send files
