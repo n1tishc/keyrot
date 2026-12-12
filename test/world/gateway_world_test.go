@@ -385,7 +385,7 @@ func TestKeyrotHasOnlyEDTAccess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, side := range []string{".partners", ".vendors"} {
+	for _, side := range []string{".partners", ".vendors", "chaos.jsonl"} {
 		if strings.Contains(string(b), side) {
 			t.Fatalf("world/inventory.yaml references the other side's directory %s", side)
 		}
@@ -402,7 +402,9 @@ func TestKeyrotHasOnlyEDTAccess(t *testing.T) {
 			if strings.Contains(string(src), `"docker"`) || strings.Contains(string(src), "docker exec") {
 				t.Errorf("%s shells out to docker", path)
 			}
-			for _, side := range []string{".partners", ".vendors"} {
+			// chaos.jsonl: the world's record of what it broke on purpose. The referee reads it;
+			// keyrot must cope with what it sees, as an EDT team would.
+			for _, side := range []string{".partners", ".vendors", "chaos.jsonl"} {
 				if strings.Contains(string(src), side) {
 					t.Errorf("%s references the other side's directory %s", path, side)
 				}

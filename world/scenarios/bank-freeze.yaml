@@ -10,3 +10,9 @@ sim_start: 2026-12-14T08:00:00Z
 run_days: 35
 campaigns:
   inbound: [borealis, cobalt]
+
+partners:
+  - account: borealis
+    # The bank still sends RSA-2048 first, but doesn't phone to check the request: in an
+    # unattended run nobody would answer, and the change would park there instead of in the freeze.
+    behaviors: {asks_question: 0}

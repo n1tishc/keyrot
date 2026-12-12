@@ -491,6 +491,10 @@ func printScore(w io.Writer, sc Scorecard, scale float64) {
 		fmt.Fprintln(w)
 	}
 	if sc.Pass {
+		if n := chaosFailures(sc); n > 0 {
+			fmt.Fprintf(w, "RESULT: PASS (no failure caused by a key change: %d failure(s) explained by chaos; no Defender trouble, no bad key installed, no old key left behind)\n", n)
+			return
+		}
 		fmt.Fprintln(w, "RESULT: PASS (no failed transfers, no Defender trouble, no bad key installed, no old key left behind)")
 		return
 	}
@@ -567,4 +571,15 @@ func minutes(m float64) string {
 		return fmt.Sprintf("%.1fh", m/60)
 	}
 	return fmt.Sprintf("%.1fd", m/60/24)
+}
+
+func chaosFailures(sc Scorecard) int {
+	n := 0
+	for _, p := range sc.Partners {
+		n += p.ChaosFailures
+	}
+	for _, v := range sc.Vendors {
+		n += v.ChaosFailures
+	}
+	return n
 }

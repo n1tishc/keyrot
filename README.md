@@ -729,10 +729,10 @@ Chaos (the world's, not a key change; failures it explains are reported, not cou
   Tue gateway_host_key on gateway, 12-15 20:47 -> 12-15 23:12: the gateway came back from a rebuild with new host keys; its team sent 5 partner(s) the new keys
   Wed vendor_maintenance on vendor-atlas, 12-16 20:47 -> 12-17 02:56: atlas's server is down for maintenance for 6h0m0s
 
-RESULT: PASS (no failed transfers, no Defender trouble, no bad key installed, no old key left behind)
+RESULT: PASS (no failure caused by a key change: 319 failure(s) explained by chaos; no Defender trouble, no bad key installed, no old key left behind)
 ```
 
-Borealis, a bank in office hours, took four sim days to accept our new host key; that outage is
+(The PASS line is today's wording; the run printed the older "no failed transfers".) Borealis, a bank in office hours, took four sim days to accept our new host key; that outage is
 the rebuild's, not a key change's. Bering's two keys are the plan: it still owes the removal.
 
 Building the chaos turned up three ways keyrot would have mishandled it, all fixed in this slice
