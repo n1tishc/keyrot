@@ -71,6 +71,10 @@ func OpenStore(path string) (*Store, error) {
 	return &Store{db: db}, nil
 }
 
+// DB is the underlying database, for packages that keep their own tables in the same file
+// (telemetry, campaigns): one state file per keyrot installation.
+func (s *Store) DB() *sql.DB { return s.db }
+
 // Close closes the database.
 func (s *Store) Close() error { return s.db.Close() }
 

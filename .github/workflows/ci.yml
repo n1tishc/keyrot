@@ -160,6 +160,11 @@ jobs:
           set +e; ./bin/keyrot -i world/inventory.yaml gateway audit; code=$?; set -e
           test "$code" -eq 2
 
+      - name: Inbound campaign, end to end (~10 min; keyrot changes Cobalt's key on its own)
+        run: make test-campaign
+
       - name: Gateway logs on failure
         if: failure()
-        run: docker compose -f world/docker-compose.yml logs --no-color --tail=200
+        run: |
+          ./bin/keyrot -i world/inventory.yaml campaign status --history || true
+          docker compose -f world/docker-compose.yml logs --no-color --tail=200

@@ -61,6 +61,10 @@ make demo      # scan -> audit -> rotate-all (while a transfer job runs) -> audi
   gateway, an SFTPGo server (a real third-party MFT product) standing in for Axway
   SecureTransport. Partners own their private keys, so keyrot reads their public keys through the
   gateway's admin API and learns which key each login used from the gateway's log.
+* **Inbound key-change campaigns** (`keyrot campaign`): keyrot asks each due partner for a new key
+  by ticket, validates and installs it next to the old one, and waits for the logs to show the
+  switch. It removes the old key only once the logs prove it unused, and rolls back on any login
+  failure. The partner bots are simulated with human behaviour, on a scaled clock.
 * **Fleet lab**: 20 more vendors (16 SFTP, 4 FTPS) in a separate compose project; `rotate --all
   --concurrency 8` rotates the fleet in about 8 s with live traffic on both protocols, 0 failed.
 * **Operator console**: `keyrot tui` shows status, findings and the programme per endpoint, and runs
@@ -386,7 +390,7 @@ brute-force **Defender** that bans IPs. Around it:
   sides can be automated.
 * **A scaled clock** (`world/.sim/clock.json`, x1440: 1 real minute = 1 sim day). The bots, the desk and
   keyrot (`settings.sim_clock`) share it. The gateway's own timestamps (log lines, `last_login`,
-  Defender bans) are real time and are converted through `internal/simclock`, in one place.
+  Defender bans) are real time and are converted through `internal/simclock` where they enter keyrot.
 
 `world/.state/` is our side (the API key, the gateway log, keyrot's state). `world/.partners/` is
 the partners' side (their private keys and state), which keyrot never reads. `bin/keyrot-world`
@@ -418,9 +422,64 @@ refuses to remove an account's last key.
 `TestCobaltKeyChangeByTicket` plays the EDT side of one inbound rotation by hand against the live
 Cobalt bot. It asks by ticket, gets the public key about a sim day later, adds it next to the old one
 and says so. It then watches the gateway log show Cobalt's server switch, removes the old key, and
-checks Cobalt's next transfers succeed. Next ([roadmap](#roadmap)): keyrot runs that
-conversation itself for every partner, as a campaign that waits, validates, reminds and escalates.
-It removes an old key only once the logs prove it unused.
+checks Cobalt's next transfers succeed.
+
+### Inbound key-change campaigns (`keyrot campaign`)
+
+keyrot runs that conversation itself, for every partner whose key is due:
+
+```bash
+./bin/keyrot -i world/inventory.yaml campaign start --dry-run   # who is due, and why
+./bin/keyrot -i world/inventory.yaml campaign start             # one ticket per partner
+./bin/keyrot -i world/inventory.yaml campaign run --every 1s    # drive them; or --once from cron
+./bin/keyrot -i world/inventory.yaml campaign status --history
+./bin/keyrot -i world/inventory.yaml campaign reply borealis "Confirmed by phone (TKT-0001)."
+make world-campaign     # all of it: every due partner plus Cobalt and Echo, to the end (~30 min)
+```
+
+For each partner keyrot:
+1. Asks for a new public key on the desk.
+2. Checks it: one line, an allowed type and size, not reused on this account or any other. If it
+   fails, keyrot says exactly why and what it accepts.
+3. Adds it **next to** the old key.
+4. Waits until the gateway's own log shows the partner's servers using it.
+5. Gives the partner's notice period.
+6. Removes each old key only once it is **provably unused**: unseen for `quiet_days` *and* three
+   times its own rhythm, with the log covering that whole stretch. Otherwise the answer is
+   `UNKNOWN`, which never removes anything.
+7. Watches the partner's IP afterwards. Any failed login puts the old keys back.
+
+A silent partner gets a reminder, then an escalation, then is flagged `STUCK` for a person. A
+partner's question waits for a person, because keyrot doesn't vouch for itself.
+
+A real run against the live Cobalt bot (`make test-campaign`; times are sim time):
+
+```
+$ keyrot campaign start --account cobalt && keyrot campaign run --every 1s --until-done
+[sim 2026-12-12 Sat 10:36] our-gateway/cobalt: installed new key SHA256:nwLq2I77ZnqJ… (ed25519) next to 1 old key(s)
+[sim 2026-12-12 Sat 13:03] our-gateway/cobalt: partner says: Done: we now log in with the new key.
+[sim 2026-12-12 Sat 13:27] our-gateway/cobalt: new key seen in the gateway log (2026-12-12 13:15 from 172.30.0.22); removal no earlier than 2026-12-19
+[sim 2026-12-20 Sun 11:24] our-gateway/cobalt: removed old key SHA256:XAJDYWFoiJek… "cobalt-mft01": last used 2026-12-12 11:13, unseen for 8.0 days (quiet window 8.0 days, fully covered)
+[sim 2026-12-20 Sun 11:24] our-gateway/cobalt: all old keys removed; watching for login failures for 24h0m0s
+[sim 2026-12-21 Mon 11:45] our-gateway/cobalt: done: new key in use, no failures for 24h0m0s after removal
+ticket TKT-0001: request_new_key public_key key_installed switched old_key_removal_notice ack
+                 old_key_removed ack close
+partner transfers failed: 0    defender entries for 172.30.0.22: none    real time: 9 min 18 s
+```
+
+What the personas test (`internal/campaign/campaign_test.go`):
+* **Borealis:** asks whether the request is genuine (no reminders while EDT owes the answer).
+  Sends RSA-2048, which is rejected, then ed25519, and gets 14 days' notice.
+* **Delta:** its key arrives split over two lines and is rejected. After the switch, its forgotten
+  weekly batch server still logs in with the 2022 key. keyrot sends the evidence (IP, time), removes
+  the unused shipments key, and keeps the batch key until it has been silent for 3 × its weekly
+  rhythm.
+* **Echo:** gets a reminder, an escalation and a `STUCK` flag, and starts moving once it answers.
+* **No false alarm:** an old key that nothing has used since the switch is still inside its
+  quiet window when the notice ends. keyrot waits instead of telling the partner a server still
+  uses it. A live run caught keyrot doing exactly that (and the bot playing along); the test
+  pins the fix.
+* **Crash replay:** a step run twice posts nothing twice and adds nothing twice.
 
 ## Sizing the programme: `keyrot simulate`
 
@@ -641,7 +700,7 @@ would otherwise resurrect revoked keys.
 - [x] Slice 9 – vendor rotation programme (`keyrot program`); Connect:Direct and mainframe documented in [ARCHITECTURE](docs/ARCHITECTURE.md#connectdirect-and-the-mainframe-documented-not-built)
 - [x] Slice 10 – inbound: partner accounts on a real MFT gateway (SFTPGo), `keyrot gateway scan|audit`, login telemetry per key
 - [x] Slice 11 – partner bots (own containers, IPs, keys and schedules; office hours, freezes, human mistakes), ticket desk, scaled sim clock, Defender bans visible per partner
-- [ ] Slice 12 – inbound rotation campaign: request → validate → stage → wait for the switch in the logs → revoke (scaled time)
+- [x] Slice 12 – inbound key-change campaigns: ticket → validate → add next to the old key → switch seen in the logs → notice → remove only provably-unused keys → verify / roll back
 - [ ] Slice 13 – scorecard: partner transfers failed, Defender bans caused, time waiting on partners
 - [ ] Slice 14 – outbound to vendors that run their own MFT (keys changed only through tickets)
 - [ ] AS2 signing-certificate rotation: designed (trading partner trusts old + new via OpenAS2's

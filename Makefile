@@ -68,6 +68,18 @@ world-up: build ## Start the world: SFTPGo gateway (:2400 SFTP, :8400 API/WebAdm
 test-world: build ## Run the world tests against the running gateway (make world-up first)
 	go test -tags world -count=1 -v ./test/world/...
 
+.PHONY: test-campaign
+test-campaign: build ## Long world test (~10 real min): keyrot runs a whole inbound key change for Cobalt
+	KEYROT_WORLD_LONG=1 go test -tags world -count=1 -v -timeout 20m -run TestCampaign ./test/world/...
+
+.PHONY: world-campaign
+world-campaign: build ## Demo: reseed, then key changes for every due partner plus Cobalt and Echo, run to the end (~30 real min)
+	./world/world.sh seed
+	./bin/keyrot -i world/inventory.yaml campaign start
+	./bin/keyrot -i world/inventory.yaml campaign start --account cobalt,echo
+	./bin/keyrot -i world/inventory.yaml campaign run --every 1s --until-done --for 45m
+	./bin/keyrot -i world/inventory.yaml campaign status --history
+
 .PHONY: world-seed
 world-seed: ## Re-seed the gateway's partner accounts to their starting state (keeps partner keys)
 	./world/world.sh seed

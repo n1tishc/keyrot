@@ -26,6 +26,11 @@ type Gateway struct {
 	// SFTPHost/SFTPPort is where partners connect (informational; printed in tickets).
 	SFTPHost string `yaml:"sftp_host"`
 	SFTPPort int    `yaml:"sftp_port"`
+	// DeskURL is the ticket desk through which key changes are agreed with partners
+	// (keyrot campaign). Optional for scan and audit.
+	DeskURL string `yaml:"desk_url"`
+	// Campaign tunes inbound key-change campaigns on this gateway (all in sim days in a world).
+	Campaign CampaignSettings `yaml:"campaign"`
 	// Partners are the accounts on the gateway that the EDT team owns. An account on the gateway
 	// that is not listed here is reported as UNMANAGED_ACCOUNT.
 	Partners []Partner `yaml:"partners"`
@@ -39,6 +44,21 @@ type Partner struct {
 	// NoticeDays overrides policy.vendor_notice_days for this partner.
 	NoticeDays int `yaml:"notice_days"`
 }
+
+// CampaignSettings: how long keyrot waits, and for what, during an inbound key change.
+type CampaignSettings struct {
+	// QuietDays: an old key must be unseen in the gateway log at least this long (and three
+	// times its own longest gap between uses) before it is removed. It must be longer than the
+	// longest schedule any partner system runs on: a monthly job needs more than 31.
+	QuietDays         int `yaml:"quiet_days"`
+	RemindAfterDays   int `yaml:"remind_after_days"`   // partner silent: reminder
+	EscalateAfterDays int `yaml:"escalate_after_days"` // partner silent: escalation
+	StuckAfterDays    int `yaml:"stuck_after_days"`    // partner silent: STUCK, for a person
+	VerifyHours       int `yaml:"verify_hours"`        // after removal: watch for failures this long
+}
+
+// DefaultCampaign is applied to any campaign field left empty.
+var DefaultCampaign = CampaignSettings{QuietDays: 35, RemindAfterDays: 3, EscalateAfterDays: 7, StuckAfterDays: 21, VerifyHours: 24}
 
 // Gateway products.
 const ProductSFTPGo = "sftpgo"
@@ -73,6 +93,16 @@ func (g *Gateway) applyDefaults() {
 	if g.SFTPPort == 0 {
 		g.SFTPPort = 22
 	}
+	c, d := &g.Campaign, DefaultCampaign
+	for _, f := range []struct {
+		v   *int
+		def int
+	}{{&c.QuietDays, d.QuietDays}, {&c.RemindAfterDays, d.RemindAfterDays},
+		{&c.EscalateAfterDays, d.EscalateAfterDays}, {&c.StuckAfterDays, d.StuckAfterDays}, {&c.VerifyHours, d.VerifyHours}} {
+		if *f.v == 0 {
+			*f.v = f.def
+		}
+	}
 }
 
 func (g Gateway) validate(i int) []error {
@@ -95,6 +125,14 @@ func (g Gateway) validate(i int) []error {
 	}
 	if g.SFTPPort < 1 || g.SFTPPort > 65535 {
 		errs = append(errs, fmt.Errorf("%s: sftp_port %d out of range", where, g.SFTPPort))
+	}
+	if g.DeskURL != "" {
+		if u, err := url.Parse(g.DeskURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			errs = append(errs, fmt.Errorf("%s: desk_url must be an http(s) URL", where))
+		}
+	}
+	if c := g.Campaign; c.QuietDays < 1 || c.RemindAfterDays < 1 || c.EscalateAfterDays <= c.RemindAfterDays || c.StuckAfterDays <= c.EscalateAfterDays || c.VerifyHours < 1 {
+		errs = append(errs, fmt.Errorf("%s: campaign: need quiet_days >= 1 and remind < escalate < stuck days", where))
 	}
 	seen := map[string]bool{}
 	for j, p := range g.Partners {

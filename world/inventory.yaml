@@ -24,6 +24,12 @@ gateways:
     login_log: .state/gateway-logs/sftpgo.log
     sftp_host: 127.0.0.1
     sftp_port: 2400
+    desk_url: http://127.0.0.1:8500          # the partner ticket desk (keyrot campaign)
+    campaign:
+      # The longest partner schedule in this world is weekly (Delta's batch server), so an old
+      # key must be silent for more than a week, and 3x its own rhythm. The default, 35, allows
+      # for monthly jobs.
+      quiet_days: 8
     # The partners the EDT team owns. An account on the gateway that is not listed here is
     # reported as UNMANAGED_ACCOUNT.
     partners:

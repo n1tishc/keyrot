@@ -275,14 +275,67 @@ public image or trial. A spike against the real server established the facts the
   locked out far longer than `ban_time`.
 * **Time.** The world runs on a scaled clock (`internal/simclock`, x1440). Partner schedules,
   office hours, response times and key ages are sim time. The gateway's log, `last_login` and
-  Defender ban expiry are real time and are converted in exactly one place
-  (`cmd/keyrot/gateway.go`, `scanGateways`). The Defender's own windows (`ban_time`,
+  Defender ban expiry are real time. They are converted with `simclock.ToSim` at the two points
+  where they enter keyrot (`scanGateways` for scans and audits, `telemetry.Ingest` for the
+  stored login history), and nowhere else. The Defender's own windows (`ban_time`,
   `observation_time`) stay real minutes, so a "5 minute" ban lasts 5 sim days. This is the one place
   where the scaling leaks.
 * **Key age has no field on the gateway.** keyrot records when it added a key, and under which
   change, in the user's admin-only `additional_info` as `{"keyrot":{"keys":{"<fp>":{"added":…,"ref":…}}}}`,
   so the gateway stays the system of record. Free text an admin left there is never overwritten.
   In that case age falls back to a `created=` tag, then to keyrot's first sighting.
+
+## Inbound key-change campaigns (`internal/campaign`, `internal/telemetry`)
+
+The partner owns its key pair, so an inbound "rotation" is a conversation, and keyrot runs it:
+
+```
+AWAITING_KEY ──valid key──▶ AWAITING_SWITCH ──new key in the log──▶ REMOVAL_SCHEDULED
+  ▲   │ bad key: key_rejected (why + what we accept)                 │ notice over; each old key
+  └───┘ silent: reminder → escalation → STUCK                        ▼ provably unused; no failures
+                    ROLLED_BACK ◀──login failures── VERIFYING ──quiet──▶ DONE
+```
+
+* **`Step` is pure.** It takes the rotation and a `View` (the ticket, the account's keys and key
+  registry, login telemetry, the Defender score on the partner's IPs, the sim time) and returns
+  the next rotation plus actions (`comment`, `add_key`, `remove_key`). Every persona is a unit
+  test with no world running (`campaign_test.go`). `Engine` gathers the view and carries out the
+  actions.
+* **Every action is safe to repeat.** If keyrot crashes after acting but before saving, the step
+  runs again:
+  - Comments are skipped when the same action is already EDT's latest word since the partner last
+    spoke (`AlreadySaid`).
+  - `AddKey` is idempotent, and a key that is already gone is not removed again.
+  - A key keyrot installed itself (its registry `ref` is the rotation ID) is recognised as its own.
+* **"Unused" must be proven** (`internal/telemetry`). The login log is read incrementally into
+  SQLite, per gateway, account and key: first and last use, count, and the longest gap between
+  uses (the key's rhythm). The verdict is `UNUSED` only if:
+  - the key is unseen for max(`quiet_days`, 3 × its longest gap);
+  - the log is known to cover that whole stretch;
+  - the log was read within the last sim hour.
+
+  Otherwise it is `IN_USE` or `UNKNOWN`, and neither ever removes a key. Coverage restarts when the
+  log is truncated or replaced (detected by size, plus a hash of the first line, so a replaced
+  file that has already grown past the old offset is still caught). Lines from before the world's
+  clock started are ignored. Usage is per account: `fjord` and `fjord_test` share a key, so a login
+  to one says nothing about the other.
+* **The weekly batch server** (Delta's forgotten box) is the case this was built around. Seen once,
+  the key has no rhythm yet, so the floor alone protects it. `quiet_days` must exceed the longest
+  partner schedule: 8 in the world, 35 by default, which allows for monthly jobs. Once seen twice
+  a week apart, the key needs 21 days of silence. A key the logs show in use after the notice
+  period produces `old_key_still_in_use` with the IP and time. keyrot re-tells the partner only if
+  it claims a fix and the key shows up again.
+* **No removal while the partner is failing.** A Defender score on the partner's allow-listed
+  IPs blocks removal. After removal, any score means rollback: the old keys are re-added from the
+  snapshot, with their original registry records, and a person takes over. keyrot never lifts a
+  ban itself.
+* **No auto-answers, no deadline revokes.** A partner's question ("is this request genuine?")
+  waits for a person (`keyrot campaign reply`); a bot vouching for itself proves nothing. A partner
+  that stays silent ends up `STUCK`; it never has a key it still uses removed on a deadline.
+* **One world, one runner.** Rotations are stamped with the sim clock's epochs, and keyrot refuses
+  to resume them in a reset world. A ticket is acted on only if its account and `ref` match the
+  rotation, because desk ticket numbers restart after a reset. A lease row allows one reconciler at
+  a time.
 
 ## Threat model (brief)
 

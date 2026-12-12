@@ -39,6 +39,16 @@ func New(simStart time.Time, scale float64) (*Clock, error) {
 	return &Clock{RealEpoch: time.Now().UTC(), SimEpoch: simStart.UTC(), Scale: scale}, nil
 }
 
+// Simulated reports whether this is a world clock rather than real time.
+func (c *Clock) Simulated() bool { return c.Scale != 1 || !c.SimEpoch.Equal(c.RealEpoch) }
+
+// WithRealNow returns a copy of the clock that reads real time from now (tests).
+func (c *Clock) WithRealNow(now func() time.Time) *Clock {
+	cp := *c
+	cp.now = now
+	return &cp
+}
+
 func (c *Clock) realNow() time.Time {
 	if c.now != nil {
 		return c.now()
