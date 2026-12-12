@@ -83,3 +83,36 @@ func TestDeskConversation(t *testing.T) {
 		t.Fatal("unknown identity accepted")
 	}
 }
+
+// A vendor sees only our outbound tickets addressed to it; a partner with the same name never
+// sees those, and a vendor cannot open tickets.
+func TestVendorSeesOnlyItsOutboundTickets(t *testing.T) {
+	s, err := NewServer(filepath.Join(t.TempDir(), "desk.json"), func() time.Time { return time.Date(2026, 12, 14, 9, 0, 0, 0, time.UTC) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(s.Handler())
+	defer srv.Close()
+	ctx := context.Background()
+	edt := NewClient(srv.URL, UserEDT)
+	out, err := edt.Create(ctx, NewTicket{Account: "atlas", Kind: KindOurKey, Subject: "Our SFTP key", Ref: "OUT-1", Action: ActionAddKey, PublicKey: "ssh-ed25519 AAAA test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := edt.Create(ctx, NewTicket{Account: "atlas", Kind: KindKeyRotation, Subject: "Your key", Ref: "ROT-1"}); err != nil {
+		t.Fatal(err)
+	}
+	vendor := NewClient(srv.URL, VendorUser("atlas"))
+	if l, err := vendor.List(ctx, Filter{}); err != nil || len(l) != 1 || l[0].ID != out.ID {
+		t.Fatalf("vendor sees %+v (%v)", l, err)
+	}
+	if l, err := NewClient(srv.URL, PartnerUser("atlas")).List(ctx, Filter{}); err != nil || len(l) != 1 || l[0].Kind != KindKeyRotation {
+		t.Fatalf("partner atlas sees %+v (%v)", l, err)
+	}
+	if _, err := vendor.Comment(ctx, out.ID, NewComment{Action: ActionKeyAdded, Body: "done"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := vendor.Create(ctx, NewTicket{Account: "atlas", Kind: KindOurKey, Subject: "x"}); err == nil {
+		t.Fatal("a vendor opened a ticket")
+	}
+}

@@ -12,6 +12,8 @@
 #                     (SIEM feed) and keyrot's own state. keyrot reads only this.
 #   world/.partners/  THE PARTNERS' side: their private keys and the gateway host keys they were
 #                     given at onboarding. keyrot never reads this directory.
+#   world/.vendors/   THE VENDORS' side: each vendor's own admin password for its own server, its
+#                     host keys, and its support team's state. keyrot never reads this directory.
 #   world/.sim/       the world itself: the sim clock (both sides read it) and the desk's tickets.
 #
 # Seeding (bin/keyrot-world seed) plays the gateway admins: it creates the partner accounts through
@@ -23,6 +25,7 @@ WORLD_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$WORLD_DIR/.." && pwd)"
 STATE_DIR="$WORLD_DIR/.state"
 PARTNERS_DIR="$WORLD_DIR/.partners"
+VENDORS_DIR="$WORLD_DIR/.vendors"
 SIM_DIR="$WORLD_DIR/.sim"
 COMPOSE=(docker compose -f "$WORLD_DIR/docker-compose.yml")
 API_URL="http://127.0.0.1:8400"
@@ -31,9 +34,23 @@ WORLD_BIN="$REPO_DIR/bin/keyrot-world"
 # directories on Linux too.
 export WORLD_UID="$(id -u)" WORLD_GID="$(id -g)"
 
+# The vendors' own MFT servers (vendor-<name> services in docker-compose.yml).
+vendors() { sed -n 's/^  vendor-\([a-z][a-z0-9]*\):$/\1/p' "$WORLD_DIR/docker-compose.yml"; }
+vendor_svcs() { vendors | sed 's/^/vendor-/' | tr '\n' ' '; }
+
 ensure_secrets() {
-  mkdir -p "$STATE_DIR" "$PARTNERS_DIR"
-  chmod 700 "$STATE_DIR" "$PARTNERS_DIR"
+  mkdir -p "$STATE_DIR" "$PARTNERS_DIR" "$VENDORS_DIR" "$STATE_DIR/keys" "$STATE_DIR/outbound"
+  chmod 700 "$STATE_DIR" "$PARTNERS_DIR" "$VENDORS_DIR" "$STATE_DIR/keys"
+  touch "$STATE_DIR/known_hosts"
+  # Each vendor's admins have their own password for their own server; we never see it.
+  local v
+  for v in $(vendors); do
+    mkdir -p "$VENDORS_DIR/$v" && chmod 700 "$VENDORS_DIR/$v"
+    if [ ! -s "$VENDORS_DIR/$v/admin.password" ]; then
+      (umask 077; head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n' >"$VENDORS_DIR/$v/admin.password")
+    fi
+    (umask 077; printf 'SFTPGO_DEFAULT_ADMIN_PASSWORD=%s\n' "$(cat "$VENDORS_DIR/$v/admin.password")" >"$VENDORS_DIR/$v.env")
+  done
   # The gateway writes its log here as uid 1000 (sftpgo). On Linux hosts that uid may not own
   # the directory, so it is opened up - lab only; the log holds no secrets.
   # The log file is pre-created too: SFTPGo's logger appends to an existing file and keeps its
@@ -54,6 +71,10 @@ compose_safe() {
   if [ ! -e "$STATE_DIR/gateway.env" ]; then
     mkdir -p "$STATE_DIR" && chmod 700 "$STATE_DIR" && (umask 077; : >"$STATE_DIR/gateway.env")
   fi
+  local v
+  for v in $(vendors); do
+    [ -e "$VENDORS_DIR/$v.env" ] || { mkdir -p "$VENDORS_DIR" && (umask 077; : >"$VENDORS_DIR/$v.env"); }
+  done
   "${COMPOSE[@]}" "$@"
 }
 
@@ -61,10 +82,12 @@ build_world_bin() {
   (cd "$REPO_DIR" && go build -o "$WORLD_BIN" ./cmd/keyrot-world)
 }
 
-# Everything except the gateway: the desk and one container per partner.
-others() { "${COMPOSE[@]}" config --services | grep -v '^gateway$'; }
+# Everything except the MFT servers (ours and the vendors'): the desk, the partners, the vendors'
+# support teams and our egress.
+others() { "${COMPOSE[@]}" config --services | grep -v '^gateway$' | grep -v '^vendor-'; }
 
 seed() {
+  ensure_secrets # idempotent: passwords are made once
   build_world_bin
   local svcs
   svcs="$(others | tr '\n' ' ')"
@@ -81,6 +104,14 @@ seed() {
   { printf '%s\n' "$hostkeys" | sed 's/^/[gateway]:2022 /'
     printf '%s\n' "$hostkeys" | sed 's/^/[127.0.0.1]:2400 /'; } >"$PARTNERS_DIR/known_hosts"
   chmod 644 "$PARTNERS_DIR/known_hosts"
+  # The same exchange outbound: each vendor gave us its host keys when we onboarded. Seeding
+  # turns them into OUR known_hosts (keyrot's and our jobs').
+  local v
+  # shellcheck disable=SC2046
+  "${COMPOSE[@]}" up -d --wait $(vendor_svcs) >/dev/null
+  for v in $(vendors); do
+    "${COMPOSE[@]}" exec -T "vendor-$v" sh -c 'cat /var/lib/sftpgo/id_*.pub' >"$VENDORS_DIR/$v/host_keys.pub"
+  done
   mkdir -p "$SIM_DIR" && chmod 755 "$SIM_DIR"
   rm -f "$SIM_DIR/desk.json"
   # A new run forgets the old one on OUR side too: old log lines would map to sim times weeks
@@ -95,16 +126,20 @@ seed() {
   rm -rf "$STATE_DIR/keyrot"
   "$WORLD_BIN" clock --scenario "$WORLD_DIR/scenario.yaml" --out "$SIM_DIR/clock.json" ${SIM_START:+--sim-start "$SIM_START"}
   "$WORLD_BIN" seed --api "$API_URL" --state "$STATE_DIR" --partners "$PARTNERS_DIR" \
-    --scenario "$WORLD_DIR/scenario.yaml" --clock "$SIM_DIR/clock.json"
+    --scenario "$WORLD_DIR/scenario.yaml" --clock "$SIM_DIR/clock.json" \
+    --vendors "$VENDORS_DIR" --keys "$STATE_DIR/keys" --known-hosts "$STATE_DIR/known_hosts" \
+    --outbound-log "$STATE_DIR/outbound/transfers.jsonl"
   # shellcheck disable=SC2086
   "${COMPOSE[@]}" up -d $svcs
   echo "  partners online: $(others | grep -c '^partner-') (docker compose -f world/docker-compose.yml logs -f partner-delta)"
+  echo "  vendors online: $(vendors | wc -l | tr -d ' ') (logs: vendorops, egress)"
 }
 
 case "${1:-}" in
   up)
     ensure_secrets
-    "${COMPOSE[@]}" up -d --wait gateway
+    # shellcheck disable=SC2046
+    "${COMPOSE[@]}" up -d --wait gateway $(vendor_svcs)
     seed
     ;;
   seed)
@@ -115,7 +150,7 @@ case "${1:-}" in
     ;;
   reset)
     compose_safe down -v
-    rm -rf "$STATE_DIR" "$PARTNERS_DIR" "$SIM_DIR"
+    rm -rf "$STATE_DIR" "$PARTNERS_DIR" "$VENDORS_DIR" "$SIM_DIR"
     "$0" up
     ;;
   *)

@@ -2,6 +2,7 @@
 lab/.keys/
 lab/fleet/.keys/
 world/.partners/
+world/.vendors/
 *.pem
 id_rsa*
 id_ed25519*
@@ -38,3 +39,5 @@ terraform/**/build/
 terraform/**/*.tfplan
 inventory.aws.yaml
 inventory.ssm.yaml
+/keyrot
+/keyrot-world

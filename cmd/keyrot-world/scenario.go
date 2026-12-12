@@ -19,6 +19,60 @@ type Scenario struct {
 	TimeScale float64   `yaml:"time_scale"` // 1440: one real minute is one sim day
 	Seed      uint64    `yaml:"seed"`       // makes every partner's choices reproducible
 	Partners  []Persona `yaml:"partners"`
+	Vendors   []Vendor  `yaml:"vendors"`
+}
+
+// Vendor is a company we send files TO: it runs its own SFTP server (another SFTPGo) with an
+// account for us, and only its admins can change the keys on that account. We hold our private
+// key; they get our public key by ticket, and do with it what they do.
+type Vendor struct {
+	Name          string           `yaml:"name"`       // desk identity, keyrot endpoint name, service vendor-<name>
+	Display       string           `yaml:"display"`    // company name
+	Account       string           `yaml:"account"`    // our account on their server
+	SFTPPort      int              `yaml:"sftp_port"`  // our egress forwards 127.0.0.1:<port> to vendor-<name>:2022
+	AdminPort     int              `yaml:"admin_port"` // their admin API, published for seeding and the referee
+	BusinessHours inventory.Window `yaml:"business_hours"`
+	ResponseTime  Spread           `yaml:"response_time"`
+	JobEvery      Dur              `yaml:"job_every"` // our scheduled transfer to them
+	JobRetry      Dur              `yaml:"job_retry"` // after a failed transfer
+	StartKey      StartKey         `yaml:"start_key"` // the key we used before keyrot (seeded)
+	Accepts       Accepts          `yaml:"accepts"`
+	Behaviors     VendorBehaviors  `yaml:"behaviors"`
+}
+
+// StartKey is our key on the vendor's server when the world starts.
+type StartKey struct {
+	Type    string `yaml:"type"` // ed25519 | rsa
+	Bits    int    `yaml:"bits"`
+	AgeDays int    `yaml:"age_days"` // created this long before the world starts (stamped into the comment as created=YYYY-MM-DD)
+}
+
+// Accepts is the vendor's own key policy (empty: anything).
+type Accepts struct {
+	Types      []string `yaml:"types"` // ssh-ed25519, ssh-rsa, ...
+	MinRSABits int      `yaml:"min_rsa_bits"`
+}
+
+// VendorBehaviors are per-ticket probabilities (0..1) of the vendor's people doing it their way.
+type VendorBehaviors struct {
+	ReplacesKey          float64 `yaml:"replaces_key"`           // installs the new key INSTEAD of adding it (kills our overlap)
+	RemovesWhenEscalated float64 `yaml:"removes_when_escalated"` // says it will remove the old key, does it only when escalated
+	GoesSilent           float64 `yaml:"goes_silent"`
+}
+
+// Vendor returns the vendor persona by name.
+func (sc *Scenario) Vendor(name string) (Vendor, bool) {
+	for _, v := range sc.Vendors {
+		if v.Name == name {
+			return v, true
+		}
+	}
+	return Vendor{}, false
+}
+
+// workTime moves t to the next moment the vendor's support team is at work.
+func (v Vendor) workTime(t time.Time) time.Time {
+	return Persona{BusinessHours: v.BusinessHours}.workTime(t)
 }
 
 // Persona is one trading partner.
@@ -159,6 +213,18 @@ func LoadScenario(path string) (*Scenario, error) {
 			if _, err := time.Parse(time.DateOnly, f.To); err != nil {
 				return nil, fmt.Errorf("%s: %s: freeze to: %w", path, p.Account, err)
 			}
+		}
+	}
+	for _, v := range sc.Vendors {
+		if v.Name == "" || seen["vendor:"+v.Name] || v.Account == "" || v.SFTPPort == 0 || v.AdminPort == 0 || v.JobEvery <= 0 {
+			return nil, fmt.Errorf("%s: vendor %q needs a unique name, account, sftp_port, admin_port and job_every", path, v.Name)
+		}
+		seen["vendor:"+v.Name] = true
+		if err := v.BusinessHours.Validate(); err != nil {
+			return nil, fmt.Errorf("%s: vendor %s: %w", path, v.Name, err)
+		}
+		if v.StartKey.Type != "ed25519" && v.StartKey.Type != "rsa" {
+			return nil, fmt.Errorf("%s: vendor %s: start_key type must be ed25519 or rsa", path, v.Name)
 		}
 	}
 	return &sc, nil

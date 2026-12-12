@@ -41,13 +41,28 @@ const (
 	ActionSwitched  = "switched"   // we now log in with the new key
 	ActionQuestion  = "question"
 	ActionAck       = "ack"
+
+	// Outbound (our key on a vendor's server; KindOurKey tickets).
+	// EDT -> vendor
+	ActionAddKey    = "add_key"    // please ADD our new public key (PublicKey) next to the current one
+	ActionRemoveKey = "remove_key" // we have switched: please remove our old key (fingerprint in Body)
+	// vendor -> EDT (a vendor refusing our key uses ActionKeyRejected, with the reason in Body)
+	ActionKeyAdded   = "key_added"
+	ActionKeyRemoved = "key_removed"
 )
 
 // Ticket kinds.
-const KindKeyRotation = "key_rotation"
+const (
+	KindKeyRotation = "key_rotation" // inbound: a partner's key on our gateway
+	KindOurKey      = "our_key"      // outbound: our key on a vendor's server
+)
 
 // Users.
 const UserEDT = "edt"
+
+// VendorUser is the desk identity of a vendor's support team. It sees only the outbound
+// (KindOurKey) tickets for its own name; partners never see those.
+func VendorUser(vendor string) string { return "vendor:" + vendor }
 
 // PartnerUser is the desk identity of a partner account.
 func PartnerUser(account string) string { return "partner:" + account }

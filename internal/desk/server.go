@@ -98,24 +98,35 @@ func fail(w http.ResponseWriter, err error) {
 	reply(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 }
 
-// identity returns the caller and, for partners, their account.
-func identity(r *http.Request) (user, account string, err error) {
-	user = r.Header.Get("X-Desk-User")
-	switch {
-	case user == UserEDT:
-		return user, "", nil
-	case strings.HasPrefix(user, "partner:") && len(user) > len("partner:"):
-		return user, strings.TrimPrefix(user, "partner:"), nil
-	}
-	return "", "", httpError{http.StatusUnauthorized, `X-Desk-User must be "edt" or "partner:<account>"`}
+// caller is who is calling: EDT (sees everything), a partner or a vendor (each sees its own).
+type caller struct {
+	user, account string
+	vendor        bool
 }
 
-func (s *Server) visible(t *Ticket, account string) bool {
-	return account == "" || t.Account == account
+// identity returns the caller.
+func identity(r *http.Request) (caller, error) {
+	user := r.Header.Get("X-Desk-User")
+	switch {
+	case user == UserEDT:
+		return caller{user: user}, nil
+	case strings.HasPrefix(user, "partner:") && len(user) > len("partner:"):
+		return caller{user: user, account: strings.TrimPrefix(user, "partner:")}, nil
+	case strings.HasPrefix(user, "vendor:") && len(user) > len("vendor:"):
+		return caller{user: user, account: strings.TrimPrefix(user, "vendor:"), vendor: true}, nil
+	}
+	return caller{}, httpError{http.StatusUnauthorized, `X-Desk-User must be "edt", "partner:<account>" or "vendor:<name>"`}
+}
+
+func (s *Server) visible(t *Ticket, c caller) bool {
+	if c.account == "" {
+		return true
+	}
+	return t.Account == c.account && (t.Kind == KindOurKey) == c.vendor
 }
 
 func (s *Server) list(w http.ResponseWriter, r *http.Request) {
-	_, account, err := identity(r)
+	c, err := identity(r)
 	if err != nil {
 		fail(w, err)
 		return
@@ -125,7 +136,7 @@ func (s *Server) list(w http.ResponseWriter, r *http.Request) {
 	defer s.mu.Unlock()
 	out := []Ticket{}
 	for _, t := range s.tickets {
-		if !s.visible(t, account) {
+		if !s.visible(t, c) {
 			continue
 		}
 		if a := q.Get("account"); a != "" && t.Account != a {
@@ -147,7 +158,7 @@ func (s *Server) list(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) get(w http.ResponseWriter, r *http.Request) {
-	_, account, err := identity(r)
+	c, err := identity(r)
 	if err != nil {
 		fail(w, err)
 		return
@@ -155,7 +166,7 @@ func (s *Server) get(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	t, ok := s.tickets[r.PathValue("id")]
-	if !ok || !s.visible(t, account) {
+	if !ok || !s.visible(t, c) {
 		fail(w, httpError{http.StatusNotFound, "no such ticket"})
 		return
 	}
@@ -163,7 +174,7 @@ func (s *Server) get(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) create(w http.ResponseWriter, r *http.Request) {
-	user, account, err := identity(r)
+	c, err := identity(r)
 	if err != nil {
 		fail(w, err)
 		return
@@ -173,8 +184,8 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 		fail(w, httpError{http.StatusBadRequest, "need account and subject"})
 		return
 	}
-	if account != "" && nt.Account != account {
-		fail(w, httpError{http.StatusForbidden, "partners open tickets for their own account only"})
+	if c.vendor || (c.account != "" && (nt.Account != c.account || nt.Kind == KindOurKey)) {
+		fail(w, httpError{http.StatusForbidden, "partners open tickets for their own account only; vendors answer ours"})
 		return
 	}
 	s.mu.Lock()
@@ -187,7 +198,7 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 	}
 	s.next++
 	if nt.Body != "" || nt.Action != "" || nt.PublicKey != "" {
-		add(t, user, NewComment{Action: nt.Action, Body: nt.Body, PublicKey: nt.PublicKey}, now)
+		add(t, c.user, NewComment{Action: nt.Action, Body: nt.Body, PublicKey: nt.PublicKey}, now)
 	}
 	s.tickets[t.ID] = t
 	if err := s.persist(); err != nil {
@@ -198,7 +209,7 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) comment(w http.ResponseWriter, r *http.Request) {
-	user, account, err := identity(r)
+	c, err := identity(r)
 	if err != nil {
 		fail(w, err)
 		return
@@ -211,7 +222,7 @@ func (s *Server) comment(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	t, ok := s.tickets[r.PathValue("id")]
-	if !ok || !s.visible(t, account) {
+	if !ok || !s.visible(t, c) {
 		fail(w, httpError{http.StatusNotFound, "no such ticket"})
 		return
 	}
@@ -219,7 +230,7 @@ func (s *Server) comment(w http.ResponseWriter, r *http.Request) {
 		fail(w, httpError{http.StatusConflict, "ticket is " + t.Status})
 		return
 	}
-	add(t, user, nc, s.now().UTC())
+	add(t, c.user, nc, s.now().UTC())
 	if err := s.persist(); err != nil {
 		fail(w, err)
 		return

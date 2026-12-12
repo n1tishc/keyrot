@@ -376,7 +376,8 @@ func TestNaivePutWipesAccount(t *testing.T) {
 	t.Log("confirmed: a partial PUT removed the key and disabled the account")
 }
 
-// TestKeyrotHasOnlyEDTAccess: keyrot gets the admin API and the log, nothing else. Its inventory
+// TestKeyrotHasOnlyEDTAccess: keyrot gets the admin API and the log, nothing else (outbound: its
+// own keys, its own MFT's transfer log, and the desk; never a vendor's admin access). Its inventory
 // must not point into the partners' side, and its code must not shell out to docker (the world
 // tooling may; keyrot may not).
 func TestKeyrotHasOnlyEDTAccess(t *testing.T) {
@@ -384,8 +385,10 @@ func TestKeyrotHasOnlyEDTAccess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(b), ".partners") {
-		t.Fatal("world/inventory.yaml references the partners' directory")
+	for _, side := range []string{".partners", ".vendors"} {
+		if strings.Contains(string(b), side) {
+			t.Fatalf("world/inventory.yaml references the other side's directory %s", side)
+		}
 	}
 	for _, dir := range []string{"cmd/keyrot", "internal"} {
 		err := filepath.WalkDir(filepath.Join(repoRoot, dir), func(path string, d os.DirEntry, err error) error {
@@ -399,8 +402,10 @@ func TestKeyrotHasOnlyEDTAccess(t *testing.T) {
 			if strings.Contains(string(src), `"docker"`) || strings.Contains(string(src), "docker exec") {
 				t.Errorf("%s shells out to docker", path)
 			}
-			if strings.Contains(string(src), ".partners") {
-				t.Errorf("%s references the partners' directory", path)
+			for _, side := range []string{".partners", ".vendors"} {
+				if strings.Contains(string(src), side) {
+					t.Errorf("%s references the other side's directory %s", path, side)
+				}
 			}
 			return nil
 		})

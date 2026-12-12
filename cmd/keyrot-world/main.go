@@ -8,6 +8,8 @@
 //	keyrot-world desk    --listen ADDR --store FILE --clock FILE
 //	keyrot-world partner --account NAME --scenario FILE --dir DIR --gateway HOST:PORT
 //	                     --known-hosts FILE --desk URL --clock FILE
+//	keyrot-world egress  [--keys DIR --known-hosts FILE --log FILE]  our scheduled transfers to vendors + forwarders
+//	keyrot-world vendors [--dir DIR --desk URL]                      the vendors' support teams
 //	keyrot-world score   [--json] [--account a,b]   the referee's scorecard (exit 2: FAIL)
 package main
 
@@ -51,8 +53,16 @@ func main() {
 		partners := fs.String("partners", "world/.partners", "partners' side (private keys)")
 		scenario := fs.String("scenario", "world/scenario.yaml", "scenario file (partner IPs)")
 		clockFile := fs.String("clock", "world/.sim/clock.json", "sim clock file")
+		vcfg := vendorSeedConfig{}
+		fs.StringVar(&vcfg.vendorsDir, "vendors", "world/.vendors", "vendors' side (their admin passwords and host keys)")
+		fs.StringVar(&vcfg.keysDir, "keys", "world/.state/keys", "OUR key store (keyrot's keys_dir)")
+		fs.StringVar(&vcfg.knownHosts, "known-hosts", "world/.state/known_hosts", "OUR known_hosts (vendor host keys)")
+		fs.StringVar(&vcfg.outLog, "outbound-log", "world/.state/outbound/transfers.jsonl", "our outbound transfer log")
 		_ = fs.Parse(os.Args[2:])
 		err = seed(*api, *state, *partners, *scenario, *clockFile)
+		if err == nil {
+			err = seedVendorsFrom(*scenario, *clockFile, vcfg)
+		}
 	case "desk":
 		fs := flag.NewFlagSet("desk", flag.ExitOnError)
 		listen := fs.String("listen", ":8500", "listen address")
@@ -72,6 +82,26 @@ func main() {
 		tick := fs.Duration("tick", 500*time.Millisecond, "real time between loop iterations")
 		_ = fs.Parse(os.Args[2:])
 		err = runPartner(ctx, *account, *scenario, *dir, *gateway, *kh, *deskURL, *clockFile, *tick)
+	case "egress":
+		fs := flag.NewFlagSet("egress", flag.ExitOnError)
+		cfg := egressConfig{out: os.Stdout}
+		fs.StringVar(&cfg.scenario, "scenario", "/scenario.yaml", "scenario file (vendors)")
+		fs.StringVar(&cfg.keysDir, "keys", "/keys", "our key store (read-only)")
+		fs.StringVar(&cfg.knownHosts, "known-hosts", "/known_hosts", "the vendors' host keys")
+		fs.StringVar(&cfg.logPath, "log", "/log/transfers.jsonl", "our outbound transfer log")
+		fs.StringVar(&cfg.clock, "clock", "/sim/clock.json", "sim clock file")
+		fs.DurationVar(&cfg.tick, "tick", 500*time.Millisecond, "real time between loop iterations")
+		_ = fs.Parse(os.Args[2:])
+		err = runEgress(ctx, cfg)
+	case "vendors":
+		fs := flag.NewFlagSet("vendors", flag.ExitOnError)
+		scenario := fs.String("scenario", "/scenario.yaml", "scenario file (vendors)")
+		dir := fs.String("dir", "/vendors", "the vendors' side (admin passwords, bot state)")
+		deskURL := fs.String("desk", "http://desk:8500", "ticket desk URL")
+		clockFile := fs.String("clock", "/sim/clock.json", "sim clock file")
+		tick := fs.Duration("tick", 500*time.Millisecond, "real time between loop iterations")
+		_ = fs.Parse(os.Args[2:])
+		err = runVendors(ctx, *scenario, *dir, *deskURL, *clockFile, *tick, os.Stdout)
 	case "score":
 		fs := flag.NewFlagSet("score", flag.ExitOnError)
 		cfg := refereeConfig{}
@@ -103,7 +133,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: keyrot-world clock|seed|desk|partner|score [flags]  (see -h of each)")
+	fmt.Fprintln(os.Stderr, "usage: keyrot-world clock|seed|desk|partner|egress|vendors|score [flags]  (see -h of each)")
 	os.Exit(2)
 }
 
@@ -181,4 +211,16 @@ func runScore(cfg refereeConfig, asJSON bool, w io.Writer) (bool, error) {
 	}
 	printScore(w, sc, f.Scale)
 	return sc.Pass, nil
+}
+
+func seedVendorsFrom(scenarioPath, clockFile string, cfg vendorSeedConfig) error {
+	sc, err := LoadScenario(scenarioPath)
+	if err != nil {
+		return err
+	}
+	clock, err := simclock.Load(clockFile)
+	if err != nil {
+		return err
+	}
+	return seedVendors(sc, clock, cfg)
 }

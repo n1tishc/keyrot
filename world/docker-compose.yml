@@ -10,6 +10,16 @@
 #                     files on a schedule with their own private keys; its people answer tickets
 #                     in office hours (world/scenario.yaml)
 #
+# The OUTBOUND side: vendors we send files to.
+#   vendor-<name>     SFTPGo 2.8.0 - each vendor's OWN server, with an account for us. Only the
+#                     vendor's admins (vendorops) can change its keys; admin API published on
+#                     127.0.0.1:8401-8403 for seeding and the referee, never given to keyrot.
+#   vendorops         the vendors' support teams: answer our key-change tickets their way
+#   egress            OUR way out, at one IP (172.30.0.30) every vendor allow-lists: our scheduled
+#                     transfers (they use whatever key keyrot's <vendor>.current points at), and
+#                     forwarders 127.0.0.1:2501-2503 -> vendor-<name>:2022 for keyrot's own
+#                     verification logins, so those leave from the same IP as production.
+#
 # keyrot gets only what an EDT team gets: the gateway's admin API (API key in
 # world/.state/gateway.apikey), the gateway's log file (world/.state/gateway-logs/sftpgo.log, as
 # shipped to a SIEM), and the ticket desk. It never gets a shell on anything and never uses
@@ -27,6 +37,27 @@ x-partner: &partner
   depends_on:
     gateway: {condition: service_healthy}
     desk: {condition: service_started}
+  restart: unless-stopped
+
+# A vendor's own MFT server. Its Defender is stricter than ours (5 points) and, like ours, counts
+# in REAL minutes: 5 minutes is 5 sim days at the world's time scale.
+x-vendor: &vendor
+  image: drakkan/sftpgo:v2.8.0
+  environment:
+    SFTPGO_DATA_PROVIDER__CREATE_DEFAULT_ADMIN: "true"
+    SFTPGO_DEFAULT_ADMIN_USERNAME: admin
+    SFTPGO_COMMON__DEFENDER__ENABLED: "true"
+    SFTPGO_COMMON__DEFENDER__THRESHOLD: "5"
+    SFTPGO_COMMON__DEFENDER__SCORE_VALID: "1"
+    SFTPGO_COMMON__DEFENDER__SCORE_INVALID: "2"
+    SFTPGO_COMMON__DEFENDER__OBSERVATION_TIME: "5"
+    SFTPGO_COMMON__DEFENDER__BAN_TIME: "5"
+  healthcheck:
+    test: ["CMD", "sftpgo", "ping"]
+    interval: 2s
+    timeout: 3s
+    retries: 30
+    start_period: 3s
   restart: unless-stopped
 
 services:
@@ -76,6 +107,74 @@ services:
       - "127.0.0.1:8500:8500"
     volumes:
       - ./.sim:/sim
+
+  vendor-atlas:
+    <<: *vendor
+    env_file: .vendors/atlas.env
+    networks:
+      world: {ipv4_address: 172.30.0.31}
+    ports:
+      - "127.0.0.1:8401:8080"
+    volumes:
+      - vendor-atlas-db:/var/lib/sftpgo
+      - vendor-atlas-data:/srv/sftpgo
+
+  vendor-bering:
+    <<: *vendor
+    env_file: .vendors/bering.env
+    networks:
+      world: {ipv4_address: 172.30.0.32}
+    ports:
+      - "127.0.0.1:8402:8080"
+    volumes:
+      - vendor-bering-db:/var/lib/sftpgo
+      - vendor-bering-data:/srv/sftpgo
+
+  vendor-corvid:
+    <<: *vendor
+    env_file: .vendors/corvid.env
+    networks:
+      world: {ipv4_address: 172.30.0.33}
+    ports:
+      - "127.0.0.1:8403:8080"
+    volumes:
+      - vendor-corvid-db:/var/lib/sftpgo
+      - vendor-corvid-data:/srv/sftpgo
+
+  vendorops:
+    <<: *partner
+    command: ["vendors"]
+    depends_on:
+      vendor-atlas: {condition: service_healthy}
+      vendor-bering: {condition: service_healthy}
+      vendor-corvid: {condition: service_healthy}
+      desk: {condition: service_started}
+    networks:
+      world: {ipv4_address: 172.30.0.34}
+    volumes:
+      - ./.vendors:/vendors
+      - ./scenario.yaml:/scenario.yaml:ro
+      - ./.sim:/sim:ro
+
+  egress:
+    <<: *partner
+    command: ["egress"]
+    depends_on:
+      vendor-atlas: {condition: service_healthy}
+      vendor-bering: {condition: service_healthy}
+      vendor-corvid: {condition: service_healthy}
+    networks:
+      world: {ipv4_address: 172.30.0.30}
+    ports:
+      - "127.0.0.1:2501:2501"
+      - "127.0.0.1:2502:2502"
+      - "127.0.0.1:2503:2503"
+    volumes:
+      - ./.state/keys:/keys:ro             # OUR key store: keyrot moves <vendor>.current at cutover
+      - ./.state/known_hosts:/known_hosts:ro
+      - ./.state/outbound:/log            # our outbound transfer log (keyrot reads it)
+      - ./scenario.yaml:/scenario.yaml:ro
+      - ./.sim:/sim:ro
 
   partner-borealis:
     <<: *partner
@@ -141,3 +240,9 @@ networks:
 volumes:
   gateway-db:
   gateway-data:
+  vendor-atlas-db:
+  vendor-atlas-data:
+  vendor-bering-db:
+  vendor-bering-data:
+  vendor-corvid-db:
+  vendor-corvid-data:

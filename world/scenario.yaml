@@ -71,3 +71,48 @@ partners:
     servers:
       - {name: policy-docs, key: id_ed25519, every: 8h}
     behaviors: {}
+
+# Vendors: companies WE send files to. Each runs its own SFTP server (another SFTPGo) with an
+# account for us; only its admins can change the keys on it, so our key changes go by ticket.
+# Our scheduled transfers leave through one egress IP (172.30.0.30), which every vendor
+# allow-lists, and so do keyrot's verification logins: a probe that trips a vendor's
+# brute-force protection bans our production jobs too, as it would in real life.
+vendors:
+  - name: atlas
+    display: Atlas Payments
+    account: acme
+    sftp_port: 2501
+    admin_port: 8401
+    business_hours: {days: [Mon, Tue, Wed, Thu, Fri], start: "09:00", end: "17:00", timezone: America/Chicago}
+    response_time: {min: 2h, p50: 8h, max: 1d}
+    job_every: 6h            # our payment files
+    job_retry: 1h
+    start_key: {type: rsa, bits: 2048, age_days: 900}   # weak and old: due
+    # Installs our new key INSTEAD of adding it: our scheduled jobs, still on the old key, start
+    # failing at once. keyrot must notice and cut over before their Defender bans our egress IP.
+    behaviors: {replaces_key: 1.0}
+
+  - name: bering
+    display: Bering Customs Brokers
+    account: acme-edi
+    sftp_port: 2502
+    admin_port: 8402
+    business_hours: {days: [Mon, Tue, Wed, Thu, Fri], start: "08:00", end: "16:00", timezone: Europe/London}
+    response_time: {min: 1d, p50: 2d, max: 3d}
+    job_every: 12h
+    job_retry: 2h
+    start_key: {type: ed25519, age_days: 400}           # old: due
+    accepts: {types: [ssh-rsa], min_rsa_bits: 4096}     # "our security standard is RSA-4096"
+    # Says it will remove our old key, and does so only when someone escalates.
+    behaviors: {removes_when_escalated: 1.0}
+
+  - name: corvid
+    display: Corvid Logistics
+    account: acme
+    sftp_port: 2503
+    admin_port: 8403
+    response_time: {min: 30m, p50: 2h, max: 6h}        # 24x7 operations desk (the control)
+    job_every: 4h
+    job_retry: 30m
+    start_key: {type: ed25519, age_days: 30}
+    behaviors: {}
