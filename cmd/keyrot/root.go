@@ -41,7 +41,29 @@ Host keys are always verified against known_hosts; keyrot fails closed on any mi
 	return root
 }
 
+// loadInventory loads the inventory for the endpoint (outbound) commands. An inventory that
+// only describes gateways is refused: otherwise `audit` would scan nothing and report clean -
+// a silent pass for a CI/cron gate - while the gateway has violations.
 func (g *globalOpts) loadInventory() (*inventory.Inventory, error) {
+	inv, err := inventory.Load(g.inventoryPath)
+	if err != nil {
+		return nil, err
+	}
+	if err := requireEndpoints(inv); err != nil {
+		return nil, err
+	}
+	return inv, nil
+}
+
+func requireEndpoints(inv *inventory.Inventory) error {
+	if len(inv.Endpoints) == 0 {
+		return fmt.Errorf("the inventory has no endpoints (outbound vendor accounts), only gateways; for partner accounts use: keyrot gateway scan | keyrot gateway audit")
+	}
+	return nil
+}
+
+// loadGatewayInventory loads the inventory for the gateway (inbound) commands.
+func (g *globalOpts) loadGatewayInventory() (*inventory.Inventory, error) {
 	return inventory.Load(g.inventoryPath)
 }
 

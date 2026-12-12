@@ -43,6 +43,14 @@ ensure_secrets() {
   (umask 077; printf 'SFTPGO_DEFAULT_ADMIN_PASSWORD=%s\n' "$(cat "$STATE_DIR/gateway-admin.password")" >"$STATE_DIR/gateway.env")
 }
 
+# Some Compose versions refuse any command (even `down`) while a service's env_file is missing.
+compose_safe() {
+  if [ ! -e "$STATE_DIR/gateway.env" ]; then
+    mkdir -p "$STATE_DIR" && chmod 700 "$STATE_DIR" && (umask 077; : >"$STATE_DIR/gateway.env")
+  fi
+  "${COMPOSE[@]}" "$@"
+}
+
 build_world_bin() {
   (cd "$REPO_DIR" && go build -o "$WORLD_BIN" ./cmd/keyrot-world)
 }
@@ -69,10 +77,10 @@ case "${1:-}" in
     seed
     ;;
   down)
-    "${COMPOSE[@]}" down
+    compose_safe down
     ;;
   reset)
-    "${COMPOSE[@]}" down -v
+    compose_safe down -v
     rm -rf "$STATE_DIR" "$PARTNERS_DIR"
     "$0" up
     ;;

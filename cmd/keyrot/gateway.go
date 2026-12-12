@@ -117,7 +117,7 @@ func newGatewayScanCmd(g *globalOpts) *cobra.Command {
 		Example: `  keyrot -i world/inventory.yaml gateway scan
   keyrot -i world/inventory.yaml gateway scan --json`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			inv, err := g.loadInventory()
+			inv, err := g.loadGatewayInventory()
 			if err != nil {
 				return err
 			}
@@ -248,7 +248,7 @@ func newGatewayAuditCmd(g *globalOpts) *cobra.Command {
 
 Exit codes: 0 = clean (warnings allowed), 1 = keyrot error, 2 = policy violations.`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			inv, err := g.loadInventory()
+			inv, err := g.loadGatewayInventory()
 			if err != nil {
 				return err
 			}
