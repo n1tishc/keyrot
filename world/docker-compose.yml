@@ -1,19 +1,39 @@
-# keyrot world: the inbound side, with a REAL third-party MFT product.
+# keyrot world: the inbound side, with a REAL third-party MFT product and partners that behave
+# like partners.
 #
-#   gateway  SFTPGo 2.8.0 - our MFT gateway (stands in for Axway SecureTransport)
-#            partners log in over SFTP     -> 127.0.0.1:2400
-#            admin REST API + WebAdmin UI  -> http://127.0.0.1:8400
+#   gateway           SFTPGo 2.8.0 - our MFT gateway (stands in for Axway SecureTransport)
+#                     partners log in over SFTP     -> 127.0.0.1:2400  (172.30.0.10:2022 inside)
+#                     admin REST API + WebAdmin UI  -> http://127.0.0.1:8400
+#   desk              the partner ticket desk (how key changes are requested and answered)
+#                                                   -> http://127.0.0.1:8500
+#   partner-<name>    one container per trading partner, at its own fixed IP: its servers send
+#                     files on a schedule with their own private keys; its people answer tickets
+#                     in office hours (world/scenario.yaml)
 #
-# keyrot gets only what an EDT team gets: the admin API (API key in world/.state/gateway.apikey)
-# and the gateway's log file (world/.state/gateway-logs/sftpgo.log, as shipped to a SIEM).
-# It never gets a shell on the gateway and never uses `docker exec` against it.
+# keyrot gets only what an EDT team gets: the gateway's admin API (API key in
+# world/.state/gateway.apikey), the gateway's log file (world/.state/gateway-logs/sftpgo.log, as
+# shipped to a SIEM), and the ticket desk. It never gets a shell on anything and never uses
+# `docker exec`; it never reads world/.partners/.
 #
-# Start with `make world-up` (world/world.sh), which also seeds partner accounts.
+# Start with `make world-up` (world/world.sh), which also seeds the gateway and starts the clock.
 name: keyrot-world
+
+x-partner: &partner
+  build:
+    context: ..
+    dockerfile: world/Dockerfile
+  image: keyrot-world:local
+  user: "${WORLD_UID:-1000}:${WORLD_GID:-1000}" # the host user: writes its own key directory
+  depends_on:
+    gateway: {condition: service_healthy}
+    desk: {condition: service_started}
+  restart: unless-stopped
 
 services:
   gateway:
     image: drakkan/sftpgo:v2.8.0
+    networks:
+      world: {ipv4_address: 172.30.0.10}
     ports:
       - "127.0.0.1:2400:2022"
       - "127.0.0.1:8400:8080"
@@ -26,8 +46,8 @@ services:
       SFTPGO_LOG_LEVEL: info
       # Brute-force protection, as on any internet-facing MFT. A failed key login scores 1
       # (once per session), an unknown user 2; at 10 points within 5 minutes the IP is banned
-      # for 5 minutes, longer on repeat. Ban/observation windows are real minutes: with the
-      # world's time scale (1 real minute = 1 sim day) a "5 minute" ban lasts 5 sim days.
+      # for 5 minutes, longer on repeat. These windows are REAL minutes: at the world's time
+      # scale (1 real minute = 1 sim day) a 5-minute ban lasts 5 sim days.
       SFTPGO_COMMON__DEFENDER__ENABLED: "true"
       SFTPGO_COMMON__DEFENDER__THRESHOLD: "10"
       SFTPGO_COMMON__DEFENDER__SCORE_VALID: "1"
@@ -45,6 +65,78 @@ services:
       retries: 30
       start_period: 3s
     restart: unless-stopped
+
+  desk:
+    <<: *partner
+    depends_on: {}
+    command: ["desk", "--listen", ":8500", "--store", "/sim/desk.json", "--clock", "/sim/clock.json"]
+    networks:
+      world: {ipv4_address: 172.30.0.11}
+    ports:
+      - "127.0.0.1:8500:8500"
+    volumes:
+      - ./.sim:/sim
+
+  partner-borealis:
+    <<: *partner
+    command: ["partner", "--account", "borealis"]
+    networks:
+      world: {ipv4_address: 172.30.0.21}
+    volumes:
+      - ./.partners/borealis:/partner
+      - ./.partners/known_hosts:/known_hosts:ro
+      - ./scenario.yaml:/scenario.yaml:ro
+      - ./.sim:/sim:ro
+
+  partner-cobalt:
+    <<: *partner
+    command: ["partner", "--account", "cobalt"]
+    networks:
+      world: {ipv4_address: 172.30.0.22}
+    volumes:
+      - ./.partners/cobalt:/partner
+      - ./.partners/known_hosts:/known_hosts:ro
+      - ./scenario.yaml:/scenario.yaml:ro
+      - ./.sim:/sim:ro
+
+  partner-delta:
+    <<: *partner
+    command: ["partner", "--account", "delta"]
+    networks:
+      world: {ipv4_address: 172.30.0.23}
+    volumes:
+      - ./.partners/delta:/partner
+      - ./.partners/known_hosts:/known_hosts:ro
+      - ./scenario.yaml:/scenario.yaml:ro
+      - ./.sim:/sim:ro
+
+  partner-echo:
+    <<: *partner
+    command: ["partner", "--account", "echo"]
+    networks:
+      world: {ipv4_address: 172.30.0.24}
+    volumes:
+      - ./.partners/echo:/partner
+      - ./.partners/known_hosts:/known_hosts:ro
+      - ./scenario.yaml:/scenario.yaml:ro
+      - ./.sim:/sim:ro
+
+  partner-fjord:
+    <<: *partner
+    command: ["partner", "--account", "fjord"]
+    networks:
+      world: {ipv4_address: 172.30.0.25}
+    volumes:
+      - ./.partners/fjord:/partner
+      - ./.partners/known_hosts:/known_hosts:ro
+      - ./scenario.yaml:/scenario.yaml:ro
+      - ./.sim:/sim:ro
+
+networks:
+  world:
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
 
 volumes:
   gateway-db:

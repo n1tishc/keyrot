@@ -32,6 +32,10 @@ type Settings struct {
 	KnownHosts string `yaml:"known_hosts"` // pinned server host keys
 	TLSPins    string `yaml:"tls_pins"`    // pinned server certificate keys (FTPS, AS2)
 	StateDir   string `yaml:"state_dir"`   // SQLite DB, audit log, backups
+	// SimClock is the world's scaled clock (world/.sim/clock.json). When set, "now" is sim time
+	// and every real timestamp from a gateway (its log, last_login) is converted to sim time
+	// through it. Empty: real time.
+	SimClock string `yaml:"sim_clock"`
 }
 
 // Endpoint is one vendor account that keyrot manages a client credential for.

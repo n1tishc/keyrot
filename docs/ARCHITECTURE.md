@@ -267,7 +267,18 @@ public image or trial. A spike against the real server established the facts the
   and checks the result. A key that vanished means a concurrent edit, and the operation fails.
 * **The Defender bans per IP and counts a failed key login once per session.** Every partner the
   host connects as shares one IP (the Docker bridge gateway), so one partner's failures would ban
-  all of them. Partner bots therefore need their own containers (their own IPs).
+  all of them. So each partner bot runs in its own container at a fixed IP (`172.30.0.21-25`),
+  and its account's `allowed_ip` is that address, as on a real gateway. keyrot joins
+  `/api/v2/defender/hosts` to accounts through `allowed_ip`, which is how it sees failed logins
+  (`LOGIN_FAILURES`, `PARTNER_BANNED`). **Retrying while banned extends the ban**
+  (`ban_time_increment`, +50% per attempt), so a partner whose server hammers a removed key stays
+  locked out far longer than `ban_time`.
+* **Time.** The world runs on a scaled clock (`internal/simclock`, x1440). Partner schedules,
+  office hours, response times and key ages are sim time. The gateway's log, `last_login` and
+  Defender ban expiry are real time and are converted in exactly one place
+  (`cmd/keyrot/gateway.go`, `scanGateways`). The Defender's own windows (`ban_time`,
+  `observation_time`) stay real minutes, so a "5 minute" ban lasts 5 sim days. This is the one place
+  where the scaling leaks.
 * **Key age has no field on the gateway.** keyrot records when it added a key, and under which
   change, in the user's admin-only `additional_info` as `{"keyrot":{"keys":{"<fp>":{"added":…,"ref":…}}}}`,
   so the gateway stays the system of record. Free text an admin left there is never overwritten.

@@ -7,6 +7,7 @@
 settings:
   state_dir: .state/keyrot          # keyrot's SQLite + audit log for the world (gitignored)
   keys_dir: .state/keyrot/keys      # unused inbound (partners hold the keys); kept out of lab/
+  sim_clock: .sim/clock.json        # the world's scaled clock: "now" and all gateway times are sim time
 
 policy:
   allowed_key_types: [ssh-ed25519, ecdsa-sha2-nistp256, ecdsa-sha2-nistp384, ssh-rsa]

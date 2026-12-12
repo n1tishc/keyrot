@@ -351,3 +351,32 @@ func codeStrings(cs []audit.Code) []string {
 	}
 	return s
 }
+
+func TestAttachDefender(t *testing.T) {
+	accts := []Account{
+		{Gateway: "gw", Account: "delta", OnGateway: true, InInventory: true, Enabled: true, AllowedIP: []string{"172.30.0.23/32"}},
+		{Gateway: "gw", Account: "cobalt", OnGateway: true, InInventory: true, Enabled: true, AllowedIP: []string{"172.30.0.22"}},
+		{Gateway: "gw", Account: "anywhere", OnGateway: true, InInventory: true, Enabled: true},
+	}
+	hosts := []DefenderHost{{IP: "172.30.0.23", Score: 12, BannedTo: "2026-12-12T09:00:00Z"}, {IP: "172.30.0.22", Score: 2}, {IP: "10.9.9.9", Score: 5}}
+	AttachDefender(accts, hosts)
+	if !accts[0].Banned() || accts[0].DefenderScore() != 12 {
+		t.Fatalf("delta: %+v", accts[0].Defender)
+	}
+	if accts[1].Banned() || accts[1].DefenderScore() != 2 {
+		t.Fatalf("cobalt (bare IP allow-list entry): %+v", accts[1].Defender)
+	}
+	if len(accts[2].Defender) != 0 {
+		t.Fatalf("an account with no allow-list must not collect strangers' scores: %+v", accts[2].Defender)
+	}
+	got := map[string][]audit.Code{}
+	for _, fd := range Evaluate(inventory.DefaultPolicy, time.Now(), accts) {
+		got[fd.Account] = append(got[fd.Account], fd.Code)
+	}
+	if len(got["delta"]) != 1 || got["delta"][0] != audit.PartnerBanned {
+		t.Errorf("delta findings %v", got["delta"])
+	}
+	if len(got["cobalt"]) != 1 || got["cobalt"][0] != audit.LoginFailures {
+		t.Errorf("cobalt findings %v", got["cobalt"])
+	}
+}

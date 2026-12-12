@@ -334,6 +334,7 @@ log shows `Accepted publickey` for the new key's fingerprint, `sftp` with the ol
 make world-up                                        # SFTPGo 2.8.0: SFTP 127.0.0.1:2400, API/WebAdmin http://127.0.0.1:8400
 ./bin/keyrot -i world/inventory.yaml gateway scan    # every partner account, key, age and LAST USED
 ./bin/keyrot -i world/inventory.yaml gateway audit   # 11 violations, 1 warning (exit 2)
+docker compose -f world/docker-compose.yml logs -f partner-delta   # a partner's day, in sim time
 make test-world                                      # world tests against the running gateway
 ```
 ```
@@ -369,15 +370,40 @@ our gateway**, which changes the problem:
 
 `world/` is a separate compose project with a *real* MFT product, SFTPGo (AGPL, `drakkan/sftpgo`).
 Axway SecureTransport has no public image or trial. SFTPGo has the same concepts: accounts with
-several login keys, an admin REST API, key-only login settings, and a brute-force **Defender**
-that bans IPs. `world/.state/` is our side (the API key, the gateway log, keyrot's state).
-`world/.partners/` is the partners' side (their private keys), which keyrot never reads.
-`bin/keyrot-world` plays the gateway admins and the partners: it seeds accounts through the API,
-back-dates when each key was registered, and has every partner log in over real SFTP.
+several login keys, an admin REST API, key-only login settings, partner IP allow-lists, and a
+brute-force **Defender** that bans IPs. Around it:
+
+* **Partners that behave like partners** (`world/scenario.yaml`). One container per partner, each at its
+  own fixed IP, and its gateway account accepts logins only from that IP. Its servers send files
+  on a schedule with their own private keys. Its people answer tickets in their office hours and
+  time zone, observe change freezes, and get things wrong. Borealis Bank sends RSA-2048 first ("our
+  standard") and phones to confirm. Delta pastes its key into an email that wraps it, retries hard,
+  and has a forgotten batch server on the 2022 key. Echo's ticket sits unread until someone escalates.
+  Fjord installs fast and switches very late. Choices are seeded, so every run is the same.
+* **A ticket desk** (`http://127.0.0.1:8500`): the channel for key changes. Each comment has a
+  structured action (`request_new_key`, `public_key`, `key_installed`, `switched`, ...), so both
+  sides can be automated.
+* **A scaled clock** (`world/.sim/clock.json`, x1440: 1 real minute = 1 sim day). The bots, the desk and
+  keyrot (`settings.sim_clock`) share it. The gateway's own timestamps (log lines, `last_login`,
+  Defender bans) are real time and are converted through `internal/simclock`, in one place.
+
+`world/.state/` is our side (the API key, the gateway log, keyrot's state). `world/.partners/` is
+the partners' side (their private keys and state), which keyrot never reads. `bin/keyrot-world`
+plays the gateway admins (seeding accounts through the API, back-dating when each key was
+registered), the desk, and the partners.
+
+**What one wrong removal does.** Remove Delta's `shipments` key by hand while that server still
+uses it. The server retries every 10 sim minutes, and within about 10 real seconds the Defender bans
+Delta's IP. That ban also locks out Delta's legacy server, *whose key is still valid*. Retrying
+while banned extends the ban (SFTPGo's `ban_time_increment`), so the 5-sim-day ban grew to about 57
+sim days. keyrot sees it through the Defender API joined to each account's allow-listed IP
+(`PARTNER_BANNED`, or `LOGIN_FAILURES` before the threshold). The gateway's info-level log records
+only successful logins, so this is where failures show.
 
 Gateway audit codes (on top of the key rules): `UNMANAGED_ACCOUNT` (an account no partner in the
 inventory owns: a test account, a partner that left), `MISSING_ACCOUNT` (onboarding not finished),
-`PASSWORD_LOGIN` (a partner account that accepts passwords). A key's age comes from the date
+`PASSWORD_LOGIN` (a partner account that accepts passwords), `PARTNER_BANNED` / `LOGIN_FAILURES`
+(the Defender has banned / scored the partner's IP). A key's age comes from the date
 recorded when it was added to the gateway (kept in the account's admin-only `additional_info`), then
 a `created=` tag, then the first time keyrot saw it.
 
@@ -388,9 +414,12 @@ read-modify-write on the raw JSON, so unknown fields travel back untouched. It t
 account and checks that no other key disappeared, which catches a concurrent admin edit. It
 refuses to remove an account's last key.
 
-Next steps ([plan](#roadmap)): partner bots on their own schedules and IPs, then a rotation
-campaign that waits days (scaled time) for each partner's new key and the logs showing the switch.
-Only then does it remove the old key, without tripping the Defender ban on the partner's IP.
+`TestCobaltKeyChangeByTicket` plays the EDT side of one inbound rotation by hand against the live
+Cobalt bot. It asks by ticket, gets the public key about a sim day later, adds it next to the old one
+and says so. It then watches the gateway log show Cobalt's server switch, removes the old key, and
+checks Cobalt's next transfers succeed. Next ([roadmap](#roadmap)): keyrot runs that
+conversation itself for every partner, as a campaign that waits, validates, reminds and escalates.
+It removes an old key only once the logs prove it unused.
 
 ## Sizing the programme: `keyrot simulate`
 
@@ -610,7 +639,7 @@ would otherwise resurrect revoked keys.
 - [x] Slice 8 – AWS Systems Manager backend (run live against a hybrid node, then torn down); rollback keeps the overlap
 - [x] Slice 9 – vendor rotation programme (`keyrot program`); Connect:Direct and mainframe documented in [ARCHITECTURE](docs/ARCHITECTURE.md#connectdirect-and-the-mainframe-documented-not-built)
 - [x] Slice 10 – inbound: partner accounts on a real MFT gateway (SFTPGo), `keyrot gateway scan|audit`, login telemetry per key
-- [ ] Slice 11 – partner bots (own keys, schedules and IPs; scripted human behaviour)
+- [x] Slice 11 – partner bots (own containers, IPs, keys and schedules; office hours, freezes, human mistakes), ticket desk, scaled sim clock, Defender bans visible per partner
 - [ ] Slice 12 – inbound rotation campaign: request → validate → stage → wait for the switch in the logs → revoke (scaled time)
 - [ ] Slice 13 – scorecard: partner transfers failed, Defender bans caused, time waiting on partners
 - [ ] Slice 14 – outbound to vendors that run their own MFT (keys changed only through tickets)

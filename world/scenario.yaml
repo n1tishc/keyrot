@@ -1,0 +1,73 @@
+# keyrot world scenario: the trading partners' people and systems.
+#
+# Each partner runs in its own container at its own IP (the gateway allow-lists it and its
+# Defender bans per IP). Each has servers that send files on a schedule with their own private
+# key, and people who answer key-change tickets slowly, in office hours, sometimes wrongly.
+#
+# Times are SIM time. time_scale 1440: one real minute is one sim day, so a two-week partner
+# migration plays out in about 15 minutes.
+#
+# Behaviours are per-ticket probabilities; seed makes every run choose the same way.
+time_scale: 1440
+seed: 20261212
+
+partners:
+  - account: borealis
+    name: Borealis Bank
+    ip: 172.30.0.21
+    business_hours: {days: [Mon, Tue, Wed, Thu, Fri], start: "09:00", end: "17:00", timezone: America/Chicago}
+    change_freeze:
+      - {from: 2026-12-20, to: 2027-01-03}   # year-end freeze: banks change nothing
+    response_time: {min: 1d, p50: 3d, max: 8d}
+    switch_delay: {min: 1d, p50: 2d, max: 5d}   # their change board meets on Tuesdays
+    retry_every: 30m
+    servers:
+      - {name: payments-out, key: id_rsa2048, every: 6h}
+    behaviors: {sends_weak_key: 1.0, asks_question: 1.0}   # "RSA-2048 is our standard"; phones to confirm
+
+  - account: cobalt
+    name: Cobalt Health
+    ip: 172.30.0.22
+    # 24x7 integration team: quick and reliable (the control group)
+    response_time: {min: 30m, p50: 2h, max: 6h}
+    switch_delay: {min: 10m, p50: 1h, max: 3h}
+    retry_every: 15m
+    servers:
+      - {name: claims-feed, key: id_ed25519, every: 2h}
+    behaviors: {}
+
+  - account: delta
+    name: Delta Logistics
+    ip: 172.30.0.23
+    business_hours: {days: [Mon, Tue, Wed, Thu, Fri], start: "08:00", end: "18:00", timezone: Europe/Amsterdam}
+    response_time: {min: 4h, p50: 1d, max: 3d}
+    switch_delay: {min: 2h, p50: 6h, max: 1d}
+    retry_every: 10m           # retries hard on failure: trips the gateway's Defender
+    servers:
+      - {name: shipments, key: id_rsa4096, every: 4h}
+      # The weekly batch box nobody remembers: still on the 2022 RSA-2048 key, and it stays on
+      # whatever key it has when the team switches, until told it still uses the old one.
+      - {name: legacy-batch, key: id_rsa2048_legacy, every: 7d, forgotten: true}
+    behaviors: {mangled_key: 1.0}   # pastes the key into an email that wraps it
+
+  - account: echo
+    name: Echo Freight
+    ip: 172.30.0.24
+    business_hours: {days: [Mon, Tue, Wed, Thu, Fri], start: "07:00", end: "15:00", timezone: America/New_York}
+    response_time: {min: 1d, p50: 4d, max: 12d}
+    switch_delay: {min: 6h, p50: 1d, max: 3d}
+    retry_every: 1h
+    servers:
+      - {name: edi-out, key: id_ed25519, every: 12h}
+    behaviors: {goes_silent: 1.0}   # the ticket sits in a shared mailbox until someone escalates
+
+  - account: fjord
+    name: Fjord Insurance
+    ip: 172.30.0.25
+    business_hours: {days: [Mon, Tue, Wed, Thu, Fri], start: "08:00", end: "16:00", timezone: Europe/Oslo}
+    response_time: {min: 2h, p50: 1d, max: 2d}
+    switch_delay: {min: 5d, p50: 9d, max: 14d}   # installs fast, switches very late
+    retry_every: 30m
+    servers:
+      - {name: policy-docs, key: id_ed25519, every: 8h}
+    behaviors: {}

@@ -13,6 +13,7 @@ import (
 	"github.com/n1tishc/keyrot/internal/audit"
 	"github.com/n1tishc/keyrot/internal/inventory"
 	"github.com/n1tishc/keyrot/internal/sftpgo"
+	"github.com/n1tishc/keyrot/internal/simclock"
 )
 
 // The inbound direction: trading partners log in to an MFT gateway WE operate (an SFTPGo server
@@ -35,6 +36,7 @@ login log to see which key each partner actually logs in with.`,
 
 type gatewayScan struct {
 	Gateway   string           `json:"gateway"`
+	TimeScale float64          `json:"time_scale"` // 1 = real time; else times are sim time
 	Product   string           `json:"product"`
 	APIURL    string           `json:"api_url"`
 	SFTPAddr  string           `json:"sftp_addr"`
@@ -56,12 +58,22 @@ func selectGateways(inv *inventory.Inventory, name string) ([]inventory.Gateway,
 	return inv.Gateways, nil
 }
 
-// scanGateways inspects each gateway and records what it saw in the inventory DB.
-func scanGateways(ctx context.Context, inv *inventory.Inventory, store *inventory.Store, gws []inventory.Gateway) []gatewayScan {
+// worldClock is the inventory's sim clock, or real time when it has none.
+func worldClock(inv *inventory.Inventory) (*simclock.Clock, error) {
+	if inv.Settings.SimClock == "" {
+		return simclock.Real(), nil
+	}
+	return simclock.Load(inv.Path(inv.Settings.SimClock))
+}
+
+// scanGateways inspects each gateway and records what it saw in the inventory DB. All times in
+// the result are on clock (sim time in the world): the gateway's own timestamps are real time
+// and are converted here, in one place.
+func scanGateways(ctx context.Context, inv *inventory.Inventory, store *inventory.Store, gws []inventory.Gateway, clock *simclock.Clock) []gatewayScan {
 	var out []gatewayScan
 	for _, gw := range gws {
-		now := time.Now().UTC()
-		s := gatewayScan{Gateway: gw.Name, Product: gw.Product, APIURL: gw.APIURL, SFTPAddr: gw.SFTPAddr(), ScannedAt: now, Accounts: []sftpgo.Account{}}
+		now := clock.Now()
+		s := gatewayScan{Gateway: gw.Name, TimeScale: clock.Scale, Product: gw.Product, APIURL: gw.APIURL, SFTPAddr: gw.SFTPAddr(), ScannedAt: now, Accounts: []sftpgo.Account{}}
 		key, err := sftpgo.LoadAPIKey(inv.Path(gw.APIKeyFile))
 		if err != nil {
 			s.Error = err.Error()
@@ -78,17 +90,40 @@ func scanGateways(ctx context.Context, inv *inventory.Inventory, store *inventor
 				continue
 			}
 			s.Logins = len(logins)
+			for i := range logins {
+				logins[i].Time = clock.ToSim(logins[i].Time)
+			}
 			usage = sftpgo.KeyUsage(logins)
 		}
 		firstSeen := func(account, fp string) time.Time {
 			t, _ := store.FirstSeen(ctx, sftpgo.Endpoint(gw.Name, account), account, fp)
 			return t
 		}
-		accts, err := sftpgo.Inspect(ctx, sftpgo.New(gw.APIURL, key), gw, usage, firstSeen, now)
+		api := sftpgo.New(gw.APIURL, key)
+		accts, err := sftpgo.Inspect(ctx, api, gw, usage, firstSeen, now)
 		if err != nil {
 			s.Error = err.Error()
 			out = append(out, s)
 			continue
+		}
+		hosts, err := api.DefenderHosts(ctx)
+		if err != nil {
+			s.Error = "defender: " + err.Error()
+			out = append(out, s)
+			continue
+		}
+		for i := range hosts { // ban expiry: real time on the gateway, sim time for us
+			if !hosts[i].BanTime.IsZero() {
+				hosts[i].BanTime = clock.ToSim(hosts[i].BanTime)
+				hosts[i].BannedTo = hosts[i].BanTime.Format(time.RFC3339)
+			}
+		}
+		sftpgo.AttachDefender(accts, hosts)
+		for i := range accts {
+			if accts[i].LastLogin != nil {
+				t := clock.ToSim(*accts[i].LastLogin)
+				accts[i].LastLogin = &t
+			}
 		}
 		s.Accounts = accts
 		for _, a := range accts {
@@ -130,7 +165,11 @@ func newGatewayScanCmd(g *globalOpts) *cobra.Command {
 				return err
 			}
 			defer store.Close()
-			scans := scanGateways(cmd.Context(), inv, store, gws)
+			clock, err := worldClock(inv)
+			if err != nil {
+				return err
+			}
+			scans := scanGateways(cmd.Context(), inv, store, gws, clock)
 			w := cmd.OutOrStdout()
 			if asJSON {
 				enc := json.NewEncoder(w)
@@ -161,6 +200,9 @@ func newGatewayScanCmd(g *globalOpts) *cobra.Command {
 
 func printGatewayScan(w io.Writer, s gatewayScan) {
 	fmt.Fprintf(w, "%s  [%s]  partners connect to sftp://%s  admin API %s\n", s.Gateway, s.Product, s.SFTPAddr, s.APIURL)
+	if s.TimeScale > 1 {
+		fmt.Fprintf(w, "  sim time %s (x%.0f): every time below is sim time\n", s.ScannedAt.Format("2006-01-02 Mon 15:04"), s.TimeScale)
+	}
 	if s.Error != "" {
 		fmt.Fprintf(w, "  ERROR: %s\n", s.Error)
 		return
@@ -188,8 +230,13 @@ func printGatewayScan(w io.Writer, s gatewayScan) {
 			state = "MISSING"
 		case !a.Enabled:
 			state = "disabled"
+		case a.Banned():
+			state = "BANNED"
 		case a.PasswordLogin:
 			state = "enabled+pw"
+		}
+		if sc := a.DefenderScore(); sc > 0 && !a.Banned() {
+			state += fmt.Sprintf(" fail:%d", sc)
 		}
 		if len(a.Keys) == 0 {
 			fmt.Fprintf(tw, "  %s\t%s\t%s\t-\t\t\t\t\t(no keys)\t\n", a.Account, partner, state)
@@ -241,6 +288,7 @@ func newGatewayAuditCmd(g *globalOpts) *cobra.Command {
   UNMANAGED_ACCOUNT               account on the gateway that no partner in the inventory owns
   MISSING_ACCOUNT                 partner in the inventory has no account on the gateway
   PASSWORD_LOGIN                  partner account may log in with a password (policy: keys only)
+  PARTNER_BANNED / LOGIN_FAILURES the gateway's defender banned / scored the partner's IP
   WEAK_ALGORITHM / WEAK_KEY_SIZE  key type not allowed, or RSA below min_rsa_bits
   KEY_TOO_OLD / ROTATION_DUE      age from the date the key was registered on the gateway,
                                   else a created= tag, else the first time keyrot saw it
@@ -261,9 +309,13 @@ Exit codes: 0 = clean (warnings allowed), 1 = keyrot error, 2 = policy violation
 				return err
 			}
 			defer store.Close()
-			now := time.Now().UTC()
+			clock, err := worldClock(inv)
+			if err != nil {
+				return err
+			}
+			now := clock.Now()
 			var accts []sftpgo.Account
-			for _, s := range scanGateways(cmd.Context(), inv, store, gws) {
+			for _, s := range scanGateways(cmd.Context(), inv, store, gws, clock) {
 				if s.Error != "" {
 					accts = append(accts, sftpgo.Account{Gateway: s.Gateway, Account: "*", Error: s.Error})
 					continue

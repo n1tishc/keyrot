@@ -1,0 +1,11 @@
+# Keep keys, state and build output out of every image build context.
+**/.keys
+**/.state
+**/.partners
+**/.sim
+.keyrot
+bin
+dist
+*.db
+*.pem
+.git

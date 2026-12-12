@@ -43,11 +43,13 @@ const (
 	UnmanagedAccount Code = "UNMANAGED_ACCOUNT" // account on the gateway that no partner in inventory owns
 	MissingAccount   Code = "MISSING_ACCOUNT"   // partner in inventory has no account on the gateway
 	PasswordLogin    Code = "PASSWORD_LOGIN"    // partner account may log in with a password (policy: keys only)
+	PartnerBanned    Code = "PARTNER_BANNED"    // the gateway's brute-force defender has banned the partner's IP
+	LoginFailures    Code = "LOGIN_FAILURES"    // failed logins from the partner's IP (defender score > 0)
 )
 
 // AllCodes lists codes in display order.
-var AllCodes = []Code{ScanFailed, InsecurePermissions, UnmanagedAccount, MissingAccount, PasswordLogin, UnknownKey, CertExpired, WeakAlgorithm, WeakKeySize, KeyTooOld,
-	DuplicateKey, UnparseableKey, CertExpiring, ServerCertExpiring, RotationDue}
+var AllCodes = []Code{ScanFailed, PartnerBanned, InsecurePermissions, UnmanagedAccount, MissingAccount, PasswordLogin, UnknownKey, CertExpired, WeakAlgorithm, WeakKeySize, KeyTooOld,
+	DuplicateKey, UnparseableKey, LoginFailures, CertExpiring, ServerCertExpiring, RotationDue}
 
 // AgeSource says where a key's creation date came from.
 type AgeSource string

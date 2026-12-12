@@ -31,6 +31,7 @@ import (
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/knownhosts"
 
+	"github.com/n1tishc/keyrot/internal/desk"
 	"github.com/n1tishc/keyrot/internal/sftpgo"
 )
 
@@ -139,90 +140,219 @@ func TestGatewayAuditFindsSeededProblems(t *testing.T) {
 	}
 }
 
+// adminCall is a raw admin API call with the EDT team's key (for test fixtures only).
+func adminCall(t *testing.T, method, path string, body any) int {
+	t.Helper()
+	key, _ := sftpgo.LoadAPIKey(filepath.Join(worldDir, ".state", "gateway.apikey"))
+	b, _ := json.Marshal(body)
+	req, _ := http.NewRequest(method, apiURL+"/api/v2"+path, bytes.NewReader(b))
+	req.Header.Set("X-SFTPGO-API-KEY", key)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	return resp.StatusCode
+}
+
+// TestAddThenRemovePartnerKey uses a throwaway account the test can log in to from the host
+// (the real partner accounts accept logins only from their partner's IP).
 func TestAddThenRemovePartnerKey(t *testing.T) {
 	reseed(t)
 	ctx := context.Background()
 	c := client(t)
-	before, err := c.GetUser(ctx, "cobalt")
+	first, firstLine := partnerKey(t, "worldtest-1")
+	if s := adminCall(t, http.MethodPost, "/users", map[string]any{"username": "worldtest", "status": 1, "description": "world test",
+		"permissions": map[string]any{"/": []string{"*"}}, "public_keys": []string{firstLine},
+		"filters": map[string]any{"denied_login_methods": []string{"password", "keyboard-interactive"}}}); s != http.StatusCreated {
+		t.Fatalf("create worldtest: HTTP %d", s)
+	}
+	defer adminCall(t, http.MethodDelete, "/users/worldtest", nil)
+	if err := partnerLogin(t, "worldtest", first); err != nil {
+		t.Fatalf("baseline login: %v", err)
+	}
+	before, err := c.GetUser(ctx, "worldtest")
 	if err != nil {
 		t.Fatal(err)
 	}
-	signer, line := partnerKey(t, "cobalt-mft02")
+	signer, line := partnerKey(t, "worldtest-2")
 	fp := ssh.FingerprintSHA256(signer.PublicKey())
 
-	if err := partnerLogin(t, "cobalt", signer); err == nil {
+	if err := partnerLogin(t, "worldtest", signer); err == nil {
 		t.Fatal("the new key logged in before it was added")
 	}
-	if err := c.AddKey(ctx, "cobalt", line, sftpgo.KeyRecord{Added: time.Now().UTC(), Ref: "TEST"}); err != nil {
+	if err := c.AddKey(ctx, "worldtest", line, sftpgo.KeyRecord{Added: time.Now().UTC(), Ref: "TEST"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := partnerLogin(t, "cobalt", signer); err != nil {
-		t.Fatalf("partner cannot log in with the added key: %v", err)
+	if err := partnerLogin(t, "worldtest", signer); err != nil {
+		t.Fatalf("cannot log in with the added key: %v", err)
 	}
-
-	// The gateway's log now attributes a login to the new key - this is the telemetry that
-	// tells keyrot a partner has switched.
-	var seen bool
-	for i := 0; i < 20 && !seen; i++ {
-		logins, err := sftpgo.ReadLogins(filepath.Join(worldDir, ".state", "gateway-logs", "sftpgo.log"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, seen = sftpgo.KeyUsage(logins)["cobalt"][fp]
-		if !seen {
-			time.Sleep(250 * time.Millisecond)
-		}
-	}
-	if !seen {
-		t.Fatal("login with the new key is not in the gateway log")
-	}
-
-	after, err := c.GetUser(ctx, "cobalt")
+	waitFor(t, 10*time.Second, "login with the new key in the gateway log", func() bool {
+		_, ok := loginsBy(t, "worldtest")[fp]
+		return ok
+	})
+	after, err := c.GetUser(ctx, "worldtest")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if after.Status != 1 || after.Description != before.Description || len(after.PublicKeys) != len(before.PublicKeys)+1 || after.PasswordLoginAllowed() {
+	if after.Status != 1 || after.Description != before.Description || len(after.PublicKeys) != 2 || after.PasswordLoginAllowed() {
 		t.Fatalf("add changed more than the key list: before %+v after %+v", before, after)
 	}
-
-	if err := c.RemoveKey(ctx, "cobalt", fp); err != nil {
+	if err := c.RemoveKey(ctx, "worldtest", fp); err != nil {
 		t.Fatal(err)
 	}
-	if err := partnerLogin(t, "cobalt", signer); err == nil {
+	if err := partnerLogin(t, "worldtest", signer); err == nil {
 		t.Fatal("the removed key still logs in")
 	}
-	final, _ := c.GetUser(ctx, "cobalt")
-	if len(final.PublicKeys) != len(before.PublicKeys) || final.Status != 1 {
-		t.Fatalf("after remove: %d keys, status %d", len(final.PublicKeys), final.Status)
+	if err := partnerLogin(t, "worldtest", first); err != nil {
+		t.Fatalf("the remaining key stopped working: %v", err)
 	}
+}
+
+func waitFor(t *testing.T, limit time.Duration, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(limit)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out after %s waiting for %s", limit, what)
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+}
+
+// loginsBy returns, for one account, fingerprint -> source IPs seen in the gateway log.
+func loginsBy(t *testing.T, account string) map[string][]string {
+	t.Helper()
+	logins, err := sftpgo.ReadLogins(filepath.Join(worldDir, ".state", "gateway-logs", "sftpgo.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string][]string{}
+	for _, l := range logins {
+		if l.Username == account && l.Fingerprint != "" {
+			out[l.Fingerprint] = append(out[l.Fingerprint], l.IP)
+		}
+	}
+	return out
+}
+
+// TestPartnersAreOnline: every partner container sends files with its seeded key(s), from its
+// own IP.
+func TestPartnersAreOnline(t *testing.T) {
+	reseed(t)
+	want := map[string]string{"borealis": "172.30.0.21", "cobalt": "172.30.0.22", "delta": "172.30.0.23", "echo": "172.30.0.24", "fjord": "172.30.0.25"}
+	for account, ip := range want {
+		waitFor(t, 30*time.Second, account+" logging in", func() bool { return len(loginsBy(t, account)) > 0 })
+		for fp, ips := range loginsBy(t, account) {
+			for _, got := range ips {
+				if got != ip {
+					t.Errorf("%s logged in with %s from %s, want only %s", account, fp, got, ip)
+				}
+			}
+		}
+	}
+	// Delta's forgotten batch server uses the 2022 key: both of Delta's keys are in use.
+	if n := len(loginsBy(t, "delta")); n != 2 {
+		t.Errorf("delta logs in with %d key(s), want 2 (shipments + legacy-batch)", n)
+	}
+}
+
+// TestCobaltKeyChangeByTicket plays the EDT side of one inbound rotation by hand against the live
+// Cobalt bot (fast, 24x7 persona): request by ticket, receive the public key days (sim) later,
+// add it next to the old one, tell them, watch the logs show the switch, remove the old key.
+func TestCobaltKeyChangeByTicket(t *testing.T) {
+	reseed(t)
+	ctx := context.Background()
+	edt := desk.NewClient("http://127.0.0.1:8500", desk.UserEDT)
+	gw := client(t)
+	before, err := gw.GetUser(ctx, "cobalt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldFP := before.Keys()[0].Fingerprint
+	waitFor(t, 30*time.Second, "cobalt's first transfer", func() bool { _, ok := loginsBy(t, "cobalt")[oldFP]; return ok })
+
+	tk, err := edt.Create(ctx, desk.NewTicket{Account: "cobalt", Kind: desk.KindKeyRotation, Subject: "SFTP key rotation",
+		Action: desk.ActionRequestKey, Body: "Please send a new ed25519 public key for your account on our gateway."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var keyLine string
+	waitFor(t, 60*time.Second, "cobalt's new public key on the ticket", func() bool {
+		tk, err = edt.Get(ctx, tk.ID)
+		if err == nil && tk.Last().Action == desk.ActionPublicKey {
+			keyLine = tk.Last().PublicKey
+			return true
+		}
+		return false
+	})
+	pub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(keyLine))
+	if err != nil || pub.Type() != ssh.KeyAlgoED25519 {
+		t.Fatalf("cobalt sent %q (%v)", keyLine, err)
+	}
+	newFP := ssh.FingerprintSHA256(pub)
+	if err := gw.AddKey(ctx, "cobalt", keyLine, sftpgo.KeyRecord{Added: time.Now().UTC(), Ref: tk.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := edt.Comment(ctx, tk.ID, desk.NewComment{Action: desk.ActionKeyInstalled, Body: "Your new key is active next to the old one. Please switch."}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 60*time.Second, "cobalt logging in with the new key", func() bool { _, ok := loginsBy(t, "cobalt")[newFP]; return ok })
+	tk, _ = edt.Get(ctx, tk.ID)
+	if tk.Last().Action != desk.ActionSwitched {
+		t.Errorf("cobalt switched but did not say so: %+v", tk.Last())
+	}
+	if err := gw.RemoveKey(ctx, "cobalt", oldFP); err != nil {
+		t.Fatal(err)
+	}
+	// Two more transfers (2 sim hours apart = 5 real seconds) with the new key only, and no
+	// failure on the partner's side.
+	start := len(transfers(t, "cobalt"))
+	waitFor(t, 30*time.Second, "two more cobalt transfers", func() bool { return len(transfers(t, "cobalt")) >= start+2 })
+	for _, r := range transfers(t, "cobalt")[start:] {
+		if !r.OK || r.KeyFP != newFP {
+			t.Errorf("transfer after the old key was removed: %+v", r)
+		}
+	}
+}
+
+type transfer struct {
+	OK    bool   `json:"ok"`
+	KeyFP string `json:"key_fingerprint"`
+	Error string `json:"error"`
+}
+
+// transfers reads the partner's own transfer log (test-only peek at the partner's side).
+func transfers(t *testing.T, account string) []transfer {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(worldDir, ".partners", account, "transfers.jsonl"))
+	if err != nil {
+		return nil
+	}
+	var out []transfer
+	for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		var r transfer
+		if json.Unmarshal([]byte(line), &r) == nil {
+			out = append(out, r)
+		}
+	}
+	return out
 }
 
 // TestNaivePutWipesAccount documents the real SFTPGo behaviour the client guards against: a PUT
 // that carries only the field you meant to change replaces the whole user.
 func TestNaivePutWipesAccount(t *testing.T) {
 	reseed(t)
-	key, _ := sftpgo.LoadAPIKey(filepath.Join(worldDir, ".state", "gateway.apikey"))
-	call := func(method, path string, body any) int {
-		b, _ := json.Marshal(body)
-		req, _ := http.NewRequest(method, apiURL+"/api/v2"+path, bytes.NewReader(b))
-		req.Header.Set("X-SFTPGO-API-KEY", key)
-		req.Header.Set("Content-Type", "application/json")
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		resp.Body.Close()
-		return resp.StatusCode
-	}
 	_, line := partnerKey(t, "trap")
-	if s := call(http.MethodPost, "/users", map[string]any{"username": "trap_demo", "status": 1,
+	if s := adminCall(t, http.MethodPost, "/users", map[string]any{"username": "trap_demo", "status": 1,
 		"permissions": map[string]any{"/": []string{"*"}}, "public_keys": []string{line}}); s != http.StatusCreated {
 		t.Fatalf("create: HTTP %d", s)
 	}
-	defer call(http.MethodDelete, "/users/trap_demo", nil)
+	defer adminCall(t, http.MethodDelete, "/users/trap_demo", nil)
 
 	// "Just update the description."
-	if s := call(http.MethodPut, "/users/trap_demo", map[string]any{"description": "updated", "permissions": map[string]any{"/": []string{"*"}}}); s != http.StatusOK {
+	if s := adminCall(t, http.MethodPut, "/users/trap_demo", map[string]any{"description": "updated", "permissions": map[string]any{"/": []string{"*"}}}); s != http.StatusOK {
 		t.Fatalf("naive put: HTTP %d", s)
 	}
 	u, err := client(t).GetUser(context.Background(), "trap_demo")
@@ -232,7 +362,7 @@ func TestNaivePutWipesAccount(t *testing.T) {
 	if len(u.PublicKeys) != 0 || u.Status != 0 {
 		t.Fatalf("SFTPGo behaviour changed? keys=%d status=%d (expected the naive PUT to wipe keys and disable the user)", len(u.PublicKeys), u.Status)
 	}
-	t.Logf("confirmed: a partial PUT removed %d key(s) and disabled the account", 1)
+	t.Log("confirmed: a partial PUT removed the key and disabled the account")
 }
 
 // TestKeyrotHasOnlyEDTAccess: keyrot gets the admin API and the log, nothing else. Its inventory

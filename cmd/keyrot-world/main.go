@@ -1,42 +1,144 @@
 // Command keyrot-world plays everyone in the keyrot world who is NOT the EDT team: the gateway's
-// admins (who hand the EDT team an API key) and the trading partners (who own private keys and
-// log in to the gateway). keyrot itself never imports this code and never reads the partners'
-// directory.
+// admins (who hand the EDT team an API key), the ticket desk, and the trading partners (who own
+// private keys, send files on a schedule and answer tickets like people do). keyrot itself never
+// imports this code and never reads the partners' directories.
 //
-//	keyrot-world seed --api URL --state DIR --partners DIR --sftp HOST:PORT
-//
-// seed resets the gateway's partner accounts to a fixed, deliberately imperfect starting state
-// (see accounts below), and has each partner log in so the gateway's log has real telemetry.
+//	keyrot-world clock   --scenario FILE --out FILE         start the sim clock now
+//	keyrot-world seed    --api URL --state DIR --partners DIR --scenario FILE
+//	keyrot-world desk    --listen ADDR --store FILE --clock FILE
+//	keyrot-world partner --account NAME --scenario FILE --dir DIR --gateway HOST:PORT
+//	                     --known-hosts FILE --desk URL --clock FILE
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+	"time"
+
+	"github.com/n1tishc/keyrot/internal/desk"
+	"github.com/n1tishc/keyrot/internal/simclock"
 )
 
 func main() {
 	if len(os.Args) < 2 {
 		usage()
 	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	var err error
 	switch os.Args[1] {
+	case "clock":
+		fs := flag.NewFlagSet("clock", flag.ExitOnError)
+		scenario := fs.String("scenario", "world/scenario.yaml", "scenario file (time_scale)")
+		out := fs.String("out", "world/.sim/clock.json", "clock file to write")
+		start := fs.String("sim-start", "", "sim start time (RFC 3339; default: now)")
+		_ = fs.Parse(os.Args[2:])
+		err = startClock(*scenario, *out, *start)
 	case "seed":
 		fs := flag.NewFlagSet("seed", flag.ExitOnError)
 		api := fs.String("api", "http://127.0.0.1:8400", "gateway admin API base URL")
 		state := fs.String("state", "world/.state", "EDT-side state dir (admin password in, API key out)")
-		partners := fs.String("partners", "world/.partners", "partner-side dir (private keys, known_hosts)")
-		sftpAddr := fs.String("sftp", "127.0.0.1:2400", "gateway SFTP address partners connect to")
+		partners := fs.String("partners", "world/.partners", "partners' side (private keys)")
+		scenario := fs.String("scenario", "world/scenario.yaml", "scenario file (partner IPs)")
+		clockFile := fs.String("clock", "world/.sim/clock.json", "sim clock file")
 		_ = fs.Parse(os.Args[2:])
-		if err := seed(*api, *state, *partners, *sftpAddr); err != nil {
-			fmt.Fprintln(os.Stderr, "keyrot-world seed:", err)
-			os.Exit(1)
-		}
+		err = seed(*api, *state, *partners, *scenario, *clockFile)
+	case "desk":
+		fs := flag.NewFlagSet("desk", flag.ExitOnError)
+		listen := fs.String("listen", ":8500", "listen address")
+		store := fs.String("store", "/sim/desk.json", "ticket store")
+		clockFile := fs.String("clock", "/sim/clock.json", "sim clock file")
+		_ = fs.Parse(os.Args[2:])
+		err = runDesk(ctx, *listen, *store, *clockFile)
+	case "partner":
+		fs := flag.NewFlagSet("partner", flag.ExitOnError)
+		account := fs.String("account", "", "partner account")
+		scenario := fs.String("scenario", "/scenario.yaml", "scenario file")
+		dir := fs.String("dir", "/partner", "the partner's directory (keys, state)")
+		gateway := fs.String("gateway", "gateway:2022", "gateway SFTP address")
+		kh := fs.String("known-hosts", "/known_hosts", "gateway host keys, as given at onboarding")
+		deskURL := fs.String("desk", "http://desk:8500", "ticket desk URL")
+		clockFile := fs.String("clock", "/sim/clock.json", "sim clock file")
+		tick := fs.Duration("tick", 500*time.Millisecond, "real time between loop iterations")
+		_ = fs.Parse(os.Args[2:])
+		err = runPartner(ctx, *account, *scenario, *dir, *gateway, *kh, *deskURL, *clockFile, *tick)
 	default:
 		usage()
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "keyrot-world %s: %v\n", os.Args[1], err)
+		os.Exit(1)
 	}
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: keyrot-world seed [--api URL] [--state DIR] [--partners DIR] [--sftp HOST:PORT]")
+	fmt.Fprintln(os.Stderr, "usage: keyrot-world clock|seed|desk|partner [flags]  (see -h of each)")
 	os.Exit(2)
+}
+
+func startClock(scenarioPath, out, start string) error {
+	sc, err := LoadScenario(scenarioPath)
+	if err != nil {
+		return err
+	}
+	simStart := time.Now().UTC().Truncate(time.Minute)
+	if start != "" {
+		if simStart, err = time.Parse(time.RFC3339, start); err != nil {
+			return fmt.Errorf("--sim-start: %w", err)
+		}
+	}
+	c, err := simclock.New(simStart, sc.TimeScale)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(out), 0o755); err != nil {
+		return err
+	}
+	fmt.Printf("  sim clock: starts %s, x%.0f (1 real minute = %s sim)\n", simStart.Format(time.RFC3339), sc.TimeScale, c.SimDuration(time.Minute))
+	return c.Save(out)
+}
+
+func runDesk(ctx context.Context, listen, store, clockFile string) error {
+	clock, err := simclock.Load(clockFile)
+	if err != nil {
+		return err
+	}
+	s, err := desk.NewServer(store, clock.Now)
+	if err != nil {
+		return err
+	}
+	srv := &http.Server{Addr: listen, Handler: s.Handler(), ReadHeaderTimeout: 5 * time.Second}
+	go func() { <-ctx.Done(); _ = srv.Close() }()
+	fmt.Printf("ticket desk on %s (sim time x%.0f)\n", listen, clock.Scale)
+	if err := srv.ListenAndServe(); err != http.ErrServerClosed {
+		return err
+	}
+	return nil
+}
+
+func runPartner(ctx context.Context, account, scenarioPath, dir, gateway, kh, deskURL, clockFile string, tick time.Duration) error {
+	sc, err := LoadScenario(scenarioPath)
+	if err != nil {
+		return err
+	}
+	p, ok := sc.Persona(account)
+	if !ok {
+		return fmt.Errorf("no persona for account %q in %s", account, scenarioPath)
+	}
+	clock, err := simclock.Load(clockFile)
+	if err != nil {
+		return err
+	}
+	b, err := newBot(botConfig{persona: p, seed: sc.Seed, dir: dir, gateway: gateway, knownHosts: kh,
+		desk: desk.NewClient(deskURL, desk.PartnerUser(account)), clock: clock, out: os.Stdout, tick: tick})
+	if err != nil {
+		return err
+	}
+	return b.run(ctx)
 }

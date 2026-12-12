@@ -3,6 +3,7 @@ package sftpgo
 import (
 	"context"
 	"fmt"
+	"net"
 	"slices"
 	"sort"
 	"strings"
@@ -20,17 +21,19 @@ type Lister interface {
 
 // Account is what an inspection learned about one account on the gateway.
 type Account struct {
-	Gateway       string       `json:"gateway"`
-	Account       string       `json:"account"`
-	Partner       string       `json:"partner,omitempty"`
-	Contact       string       `json:"contact,omitempty"`
-	InInventory   bool         `json:"in_inventory"`
-	OnGateway     bool         `json:"on_gateway"`
-	Enabled       bool         `json:"enabled"`
-	PasswordLogin bool         `json:"password_login_allowed"`
-	LastLogin     *time.Time   `json:"last_login,omitempty"`
-	Keys          []AccountKey `json:"keys"`
-	Error         string       `json:"error,omitempty"`
+	Gateway       string         `json:"gateway"`
+	Account       string         `json:"account"`
+	Partner       string         `json:"partner,omitempty"`
+	Contact       string         `json:"contact,omitempty"`
+	InInventory   bool           `json:"in_inventory"`
+	OnGateway     bool           `json:"on_gateway"`
+	Enabled       bool           `json:"enabled"`
+	PasswordLogin bool           `json:"password_login_allowed"`
+	LastLogin     *time.Time     `json:"last_login,omitempty"`
+	AllowedIP     []string       `json:"allowed_ip,omitempty"` // where the partner may connect from
+	Defender      []DefenderHost `json:"defender,omitempty"`   // defender entries for those addresses
+	Keys          []AccountKey   `json:"keys"`
+	Error         string         `json:"error,omitempty"`
 }
 
 // AccountKey is one public key on an account, with its age and what the logs say about it.
@@ -89,6 +92,7 @@ func fill(a *Account, u User, usage map[string]Usage, firstSeen FirstSeenFunc, n
 	a.OnGateway = true
 	a.Enabled = u.Status == 1
 	a.PasswordLogin = u.PasswordLoginAllowed()
+	a.AllowedIP = u.AllowedIP
 	if !u.LastLogin.IsZero() {
 		t := u.LastLogin
 		a.LastLogin = &t
@@ -127,6 +131,50 @@ func keyAge(k Key, reg map[string]KeyRecord, account string, firstSeen FirstSeen
 	return now.UTC(), audit.AgeFromFirstSeen
 }
 
+// AttachDefender joins the gateway's defender entries to the accounts whose allow-listed
+// addresses they fall in. A partner reaches the gateway only from its own IPs, so a score on one
+// of them is that partner failing to log in - the gateway's info-level log records successes
+// only, so this is where failures show.
+func AttachDefender(accts []Account, hosts []DefenderHost) {
+	for i := range accts {
+		var nets []*net.IPNet
+		for _, c := range accts[i].AllowedIP {
+			if !strings.Contains(c, "/") {
+				c += "/32"
+			}
+			if _, n, err := net.ParseCIDR(c); err == nil {
+				nets = append(nets, n)
+			}
+		}
+		for _, h := range hosts {
+			ip := net.ParseIP(h.IP)
+			if ip == nil {
+				continue
+			}
+			for _, n := range nets {
+				if n.Contains(ip) {
+					accts[i].Defender = append(accts[i].Defender, h)
+					break
+				}
+			}
+		}
+	}
+}
+
+// Banned reports whether any of the account's addresses is banned.
+func (a Account) Banned() bool {
+	return slices.ContainsFunc(a.Defender, func(h DefenderHost) bool { return h.Banned() })
+}
+
+// DefenderScore is the highest defender score among the account's addresses.
+func (a Account) DefenderScore() int {
+	m := 0
+	for _, h := range a.Defender {
+		m = max(m, h.Score)
+	}
+	return m
+}
+
 // Endpoint names an account in findings: "<gateway>/<account>".
 func Endpoint(gw, account string) string { return gw + "/" + account }
 
@@ -154,6 +202,17 @@ func Evaluate(p inventory.Policy, now time.Time, accounts []Account) []audit.Fin
 			f(audit.SeverityError, audit.UnmanagedAccount,
 				fmt.Sprintf("account %q exists on the gateway (%d key(s), %s) but no partner in the inventory owns it", a.Account, len(a.Keys), enabledWord(a.Enabled)),
 				"find the owner: add it to the inventory, or disable and delete it (left over from onboarding or a departed partner?)")
+		}
+		for _, h := range a.Defender {
+			if h.Banned() {
+				f(audit.SeverityError, audit.PartnerBanned,
+					fmt.Sprintf("the gateway's defender has banned %s until %s: every login from this partner is refused, even with a valid key", h.IP, h.BannedTo),
+					"find why its logins failed (a removed key still in use?); fix that first, then lift the ban in the gateway (Defender) once the partner is on a working key")
+			} else if h.Score > 0 {
+				f(audit.SeverityWarning, audit.LoginFailures,
+					fmt.Sprintf("failed logins from %s: defender score %d (a ban follows at the gateway's threshold)", h.IP, h.Score),
+					"check which key the partner's servers present; a server may still use a key that was removed")
+			}
 		}
 		if a.PasswordLogin && a.Enabled {
 			f(audit.SeverityError, audit.PasswordLogin,

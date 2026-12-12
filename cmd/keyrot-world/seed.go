@@ -15,9 +15,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/pkg/sftp"
+	"regexp"
+
 	"golang.org/x/crypto/ssh"
-	"golang.org/x/crypto/ssh/knownhosts"
+
+	"github.com/n1tishc/keyrot/internal/simclock"
 )
 
 // A partner key in the seeded world. registered is when the gateway admins added it (written to
@@ -30,7 +32,6 @@ type seedKey struct {
 	comment    string
 	registered time.Time
 	ref        string
-	logins     int // how many times the partner logs in with it during seeding
 }
 
 type seedAccount struct {
@@ -57,17 +58,17 @@ type seedAccount struct {
 func accounts(now time.Time) []seedAccount {
 	daysAgo := func(d int) time.Time { return now.AddDate(0, 0, -d).Truncate(24 * time.Hour) }
 	date := func(s string) time.Time { t, _ := time.Parse(time.DateOnly, s); return t }
-	fjordKey := seedKey{file: "id_ed25519", typ: "ed25519", comment: "fjord-prod", registered: daysAgo(30), ref: "CHG-2026-1107", logins: 1}
+	fjordKey := seedKey{file: "id_ed25519", typ: "ed25519", comment: "fjord-prod", registered: daysAgo(30), ref: "CHG-2026-1107"}
 	return []seedAccount{
 		{account: "borealis", description: "Borealis Bank", keys: []seedKey{
-			{file: "id_rsa2048", typ: "rsa", bits: 2048, comment: "borealis-prod-2023", registered: date("2023-04-11"), ref: "CHG-2023-0412", logins: 2}}},
+			{file: "id_rsa2048", typ: "rsa", bits: 2048, comment: "borealis-prod-2023", registered: date("2023-04-11"), ref: "CHG-2023-0412"}}},
 		{account: "cobalt", description: "Cobalt Health", keys: []seedKey{
-			{file: "id_ed25519", typ: "ed25519", comment: "cobalt-mft01", registered: daysAgo(20), ref: "CHG-2026-1120", logins: 3}}},
+			{file: "id_ed25519", typ: "ed25519", comment: "cobalt-mft01", registered: daysAgo(20), ref: "CHG-2026-1120"}}},
 		{account: "delta", description: "Delta Logistics", keys: []seedKey{
-			{file: "id_rsa4096", typ: "rsa", bits: 4096, comment: "delta-sftp-2026", registered: daysAgo(80), ref: "CHG-2026-0919", logins: 2},
-			{file: "id_rsa2048_legacy", typ: "rsa", bits: 2048, comment: "delta-legacy-batch", registered: date("2022-02-07"), ref: "CHG-2022-0207", logins: 1}}},
+			{file: "id_rsa4096", typ: "rsa", bits: 4096, comment: "delta-sftp-2026", registered: daysAgo(80), ref: "CHG-2026-0919"},
+			{file: "id_rsa2048_legacy", typ: "rsa", bits: 2048, comment: "delta-legacy-batch", registered: date("2022-02-07"), ref: "CHG-2022-0207"}}},
 		{account: "echo", description: "Echo Freight", passwordLogin: true, keys: []seedKey{
-			{file: "id_ed25519", typ: "ed25519", comment: "echo@freight-gw", logins: 1}}},
+			{file: "id_ed25519", typ: "ed25519", comment: "echo@freight-gw"}}},
 		{account: "fjord", description: "Fjord Insurance", keys: []seedKey{fjordKey}},
 		{account: "fjord_test", description: "test account, 2025 onboarding", keys: []seedKey{fjordKey}},
 		{account: "hollis", description: "Hollis Packaging (offboarded 2024)", disabled: true, keys: []seedKey{
@@ -84,7 +85,15 @@ func keyOwner(account string) string {
 	return account
 }
 
-func seed(apiURL, stateDir, partnersDir, sftpAddr string) error {
+func seed(apiURL, stateDir, partnersDir, scenarioPath, clockFile string) error {
+	sc, err := LoadScenario(scenarioPath)
+	if err != nil {
+		return err
+	}
+	clock, err := simclock.Load(clockFile)
+	if err != nil {
+		return err
+	}
 	pw, err := os.ReadFile(filepath.Join(stateDir, "gateway-admin.password"))
 	if err != nil {
 		return err
@@ -103,45 +112,57 @@ func seed(apiURL, stateDir, partnersDir, sftpAddr string) error {
 	if err := a.clearDefender(); err != nil {
 		return fmt.Errorf("clear defender: %w", err)
 	}
-	now := time.Now().UTC()
-	accts := accounts(now)
+	// Key registrations are back-dated against the SIM clock: that is the "now" keyrot audits with.
+	accts := accounts(clock.Now())
 	for _, sa := range accts {
-		user, err := buildUser(sa, filepath.Join(partnersDir, keyOwner(sa.account)))
+		dir := filepath.Join(partnersDir, keyOwner(sa.account))
+		if err := resetPartnerDir(dir); err != nil {
+			return err
+		}
+		// Each partner may connect only from its own fixed IP, as on a real gateway.
+		var allowed []string
+		if p, ok := sc.Persona(keyOwner(sa.account)); ok && p.IP != "" {
+			allowed = []string{p.IP + "/32"}
+		}
+		user, err := buildUser(sa, dir, allowed)
 		if err != nil {
 			return fmt.Errorf("%s: %w", sa.account, err)
 		}
 		if _, err := a.do(http.MethodPost, "/users", user, nil); err != nil {
 			return fmt.Errorf("create %s: %w", sa.account, err)
 		}
-		fmt.Printf("  account %-11s %d key(s)%s%s\n", sa.account, len(sa.keys),
+		ip := "any IP"
+		if len(allowed) > 0 {
+			ip = "from " + allowed[0]
+		}
+		fmt.Printf("  account %-11s %d key(s), %s%s%s\n", sa.account, len(sa.keys), ip,
 			map[bool]string{true: ", password login allowed"}[sa.passwordLogin], map[bool]string{true: ", disabled"}[sa.disabled])
 	}
+	fmt.Printf("  EDT team API key: %s\n", keyPath)
+	return nil
+}
 
-	// The partners go about their business: each logs in with the keys it actually uses.
-	hk, err := knownhosts.New(filepath.Join(partnersDir, "known_hosts"))
-	if err != nil {
-		return fmt.Errorf("partner known_hosts: %w", err)
+// botKey matches key files a partner bot generated during a run (seeded keys have no timestamp).
+var botKey = regexp.MustCompile(`_\d{8}T\d{4}$`)
+
+// resetPartnerDir forgets everything a partner bot did in a previous run: its state, its
+// transfer log and the keys it generated. The seeded keys stay.
+func resetPartnerDir(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
 	}
-	n := 0
-	for _, sa := range accts {
-		if sa.disabled {
-			continue
-		}
-		for _, k := range sa.keys {
-			for i := 0; i < k.logins; i++ {
-				signer, err := loadSigner(filepath.Join(partnersDir, keyOwner(sa.account), k.file))
-				if err != nil {
-					return err
-				}
-				if err := upload(sftpAddr, sa.account, signer, hk, fmt.Sprintf("seed-%s-%d.edi", k.comment, i)); err != nil {
-					return fmt.Errorf("partner %s login with %s: %w", sa.account, k.comment, err)
-				}
-				n++
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		n := e.Name()
+		if n == "state.json" || n == "transfers.jsonl" || botKey.MatchString(n) {
+			if err := os.Remove(filepath.Join(dir, n)); err != nil {
+				return err
 			}
 		}
 	}
-	fmt.Printf("  %d partner login(s) recorded in the gateway log\n", n)
-	fmt.Printf("  EDT team API key: %s\n", keyPath)
 	return nil
 }
 
@@ -150,7 +171,7 @@ type registryRecord struct {
 	Ref   string    `json:"ref,omitempty"`
 }
 
-func buildUser(sa seedAccount, dir string) (map[string]any, error) {
+func buildUser(sa seedAccount, dir string, allowedIP []string) (map[string]any, error) {
 	var pubs []string
 	reg := map[string]registryRecord{}
 	for _, k := range sa.keys {
@@ -169,14 +190,18 @@ func buildUser(sa seedAccount, dir string) (map[string]any, error) {
 		"description": sa.description,
 		"permissions": map[string]any{"/": []string{"*"}},
 		"public_keys": pubs,
-		"filters":     map[string]any{"denied_login_methods": []string{"password", "keyboard-interactive"}},
 	}
+	filters := map[string]any{"denied_login_methods": []string{"password", "keyboard-interactive"}}
 	if sa.passwordLogin {
 		b := make([]byte, 16)
 		_, _ = rand.Read(b)
 		u["password"] = hex.EncodeToString(b) // never used; it only has to exist
-		u["filters"] = map[string]any{}
+		filters = map[string]any{}
 	}
+	if len(allowedIP) > 0 {
+		filters["allowed_ip"] = allowedIP
+	}
+	u["filters"] = filters
 	if len(reg) > 0 {
 		b, _ := json.Marshal(map[string]any{"keyrot": map[string]any{"keys": reg}})
 		u["additional_info"] = string(b)
@@ -236,29 +261,4 @@ func loadSigner(path string) (ssh.Signer, error) {
 		return nil, err
 	}
 	return ssh.ParsePrivateKey(b)
-}
-
-// upload logs in as a partner would (strict host key checking against what the partner was
-// given at onboarding) and drops one file.
-func upload(addr, user string, signer ssh.Signer, hk ssh.HostKeyCallback, name string) error {
-	cfg := &ssh.ClientConfig{User: user, Auth: []ssh.AuthMethod{ssh.PublicKeys(signer)}, HostKeyCallback: hk, Timeout: 10 * time.Second}
-	conn, err := ssh.Dial("tcp", addr, cfg)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	c, err := sftp.NewClient(conn)
-	if err != nil {
-		return err
-	}
-	defer c.Close()
-	f, err := c.Create(name)
-	if err != nil {
-		return err
-	}
-	_, err = fmt.Fprintf(f, "ISA*00*          *00*          *ZZ*%-15s*ZZ*KEYROTGW       *%s~\n", strings.ToUpper(user), time.Now().UTC().Format("060102*1504"))
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
-	return err
 }

@@ -2,7 +2,8 @@
 # world/world.sh - the keyrot "world": a real MFT gateway (SFTPGo) that trading partners log in to.
 #
 #   world.sh up      generate the gateway admin password (once), start SFTPGo, then seed
-#   world.sh seed    reset every partner account on the gateway to the seeded starting state
+#   world.sh seed    stop the partners, restart the sim clock, empty the ticket desk, reset every
+#                    partner account on the gateway to its starting state, start the partners
 #   world.sh down    stop the gateway (keeps its database and files)
 #   world.sh reset   destroy the gateway's volumes, partner keys and keyrot's world state; then up
 #
@@ -11,19 +12,24 @@
 #                     (SIEM feed) and keyrot's own state. keyrot reads only this.
 #   world/.partners/  THE PARTNERS' side: their private keys and the gateway host keys they were
 #                     given at onboarding. keyrot never reads this directory.
+#   world/.sim/       the world itself: the sim clock (both sides read it) and the desk's tickets.
 #
-# Seeding (bin/keyrot-world seed) plays the gateway admins and the partners: it creates the
-# accounts through the admin API, back-dates key registrations, and has each partner log in
-# once so the gateway's log has real telemetry. See cmd/keyrot-world for the seeded state.
+# Seeding (bin/keyrot-world seed) plays the gateway admins: it creates the partner accounts through
+# the admin API (each allow-listed to its partner's IP) and back-dates key registrations. Then one
+# container per partner (world/scenario.yaml) starts sending files and answering tickets.
 set -euo pipefail
 
 WORLD_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$WORLD_DIR/.." && pwd)"
 STATE_DIR="$WORLD_DIR/.state"
 PARTNERS_DIR="$WORLD_DIR/.partners"
+SIM_DIR="$WORLD_DIR/.sim"
 COMPOSE=(docker compose -f "$WORLD_DIR/docker-compose.yml")
 API_URL="http://127.0.0.1:8400"
 WORLD_BIN="$REPO_DIR/bin/keyrot-world"
+# The partner and desk containers run as the host user, so they can write their bind-mounted
+# directories on Linux too.
+export WORLD_UID="$(id -u)" WORLD_GID="$(id -g)"
 
 ensure_secrets() {
   mkdir -p "$STATE_DIR" "$PARTNERS_DIR"
@@ -55,22 +61,40 @@ build_world_bin() {
   (cd "$REPO_DIR" && go build -o "$WORLD_BIN" ./cmd/keyrot-world)
 }
 
+# Everything except the gateway: the desk and one container per partner.
+others() { "${COMPOSE[@]}" config --services | grep -v '^gateway$'; }
+
 seed() {
   build_world_bin
-  # The partners were given the gateway's host key fingerprint at onboarding (trusted channel).
-  # Here the gateway operators read it out of band from the container; this is world-side
-  # tooling, never keyrot.
+  local svcs
+  svcs="$(others | tr '\n' ' ')"
+  # shellcheck disable=SC2086
+  "${COMPOSE[@]}" stop $svcs >/dev/null 2>&1 || true
+  # Build before the clock starts: at x1440 a 90 s image build would cost the world 1.5 sim days.
+  # shellcheck disable=SC2086
+  "${COMPOSE[@]}" build --quiet $svcs
+  # The partners were given the gateway's host keys at onboarding (a trusted channel). Here the
+  # gateway operators read them out of band from the container; this is world-side tooling,
+  # never keyrot. Partners connect as gateway:2022 inside the world, tests as 127.0.0.1:2400.
   local hostkeys
   hostkeys="$("${COMPOSE[@]}" exec -T gateway sh -c 'cat /var/lib/sftpgo/id_*.pub')"
-  printf '%s\n' "$hostkeys" | sed 's/^/[127.0.0.1]:2400 /' >"$PARTNERS_DIR/known_hosts"
-  chmod 600 "$PARTNERS_DIR/known_hosts"
-  "$WORLD_BIN" seed --api "$API_URL" --state "$STATE_DIR" --partners "$PARTNERS_DIR" --sftp 127.0.0.1:2400
+  { printf '%s\n' "$hostkeys" | sed 's/^/[gateway]:2022 /'
+    printf '%s\n' "$hostkeys" | sed 's/^/[127.0.0.1]:2400 /'; } >"$PARTNERS_DIR/known_hosts"
+  chmod 644 "$PARTNERS_DIR/known_hosts"
+  mkdir -p "$SIM_DIR" && chmod 755 "$SIM_DIR"
+  rm -f "$SIM_DIR/desk.json"
+  "$WORLD_BIN" clock --scenario "$WORLD_DIR/scenario.yaml" --out "$SIM_DIR/clock.json" ${SIM_START:+--sim-start "$SIM_START"}
+  "$WORLD_BIN" seed --api "$API_URL" --state "$STATE_DIR" --partners "$PARTNERS_DIR" \
+    --scenario "$WORLD_DIR/scenario.yaml" --clock "$SIM_DIR/clock.json"
+  # shellcheck disable=SC2086
+  "${COMPOSE[@]}" up -d $svcs
+  echo "  partners online: $(others | grep -c '^partner-') (docker compose -f world/docker-compose.yml logs -f partner-delta)"
 }
 
 case "${1:-}" in
   up)
     ensure_secrets
-    "${COMPOSE[@]}" up -d --wait
+    "${COMPOSE[@]}" up -d --wait gateway
     seed
     ;;
   seed)
@@ -81,7 +105,7 @@ case "${1:-}" in
     ;;
   reset)
     compose_safe down -v
-    rm -rf "$STATE_DIR" "$PARTNERS_DIR"
+    rm -rf "$STATE_DIR" "$PARTNERS_DIR" "$SIM_DIR"
     "$0" up
     ;;
   *)
