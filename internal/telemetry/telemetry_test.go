@@ -236,3 +236,45 @@ func TestSilenceEndsAtTheLastRead(t *testing.T) {
 		t.Fatalf("with the log read up to now: %s", v)
 	}
 }
+
+// TestCopytruncateHole: the log is emptied while the gateway still holds it open without
+// O_APPEND (logrotate copytruncate; world.sh seed once did this). The gateway keeps writing at its
+// old offset, so the file restarts with a hole of NULs and then new lines, and is never smaller
+// than what we read. The reset must be seen, and the new lines read, not one giant junk line.
+func TestCopytruncateHole(t *testing.T) {
+	w := newWorld(t)
+	for i := 0; i < 50; i++ {
+		w.login(s0.Add(time.Duration(i)*time.Hour), "cobalt", "SHA256:old", "172.30.0.22")
+	}
+	w.at(s0.Add(3 * day))
+	w.ingest()
+	st, err := os.Stat(w.log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(w.log, 0); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(w.log, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := fmt.Sprintf(`{"level":"info","time":%q,"sender":"login","ip":"172.30.0.22","username":"cobalt","method":"publickey: SHA256:new:c (ssh-ed25519)","protocol":"SSH"}`+"\n",
+		w.clock.ToReal(s0.Add(4*day)).Format("2006-01-02T15:04:05.000"))
+	if _, err := f.WriteAt([]byte(line+line), st.Size()); err != nil { // the writer's old offset
+		t.Fatal(err)
+	}
+	f.Close()
+	w.at(s0.Add(5 * day))
+	r := w.ingest()
+	if !r.Reset || r.Logins != 2 {
+		t.Fatalf("after the hole: %+v (want a reset and 2 logins)", r)
+	}
+	cov, _ := w.db.Coverage(context.Background(), "gw")
+	if !cov.Start.Equal(s0.Add(4 * day)) {
+		t.Fatalf("coverage start %v, want the first line after the hole", cov.Start)
+	}
+	if r := w.ingest(); r.Reset {
+		t.Fatal("the same holed file read twice must not look like a new reset")
+	}
+}

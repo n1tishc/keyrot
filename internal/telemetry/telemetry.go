@@ -206,8 +206,23 @@ func (d *DB) cursor(ctx context.Context, gateway string) (cursor, bool, error) {
 }
 
 // readHead hashes the file's first complete line ("" while there is none) and returns it.
+// Leading NULs (the hole a copytruncate leaves) are skipped: the first line is the first real one.
 func readHead(f *os.File) (string, []byte, error) {
-	line, err := bufio.NewReaderSize(io.NewSectionReader(f, 0, 64*1024), 64*1024).ReadBytes('\n')
+	br := bufio.NewReaderSize(io.NewSectionReader(f, 0, 1<<62), 64*1024)
+	for {
+		b, err := br.ReadByte()
+		if errors.Is(err, io.EOF) {
+			return "", nil, nil
+		}
+		if err != nil {
+			return "", nil, err
+		}
+		if b != 0 {
+			_ = br.UnreadByte()
+			break
+		}
+	}
+	line, err := br.ReadBytes('\n')
 	if err != nil && !errors.Is(err, io.EOF) {
 		return "", nil, err
 	}

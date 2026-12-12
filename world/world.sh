@@ -85,9 +85,13 @@ seed() {
   rm -f "$SIM_DIR/desk.json"
   # A new run forgets the old one on OUR side too: old log lines would map to sim times weeks
   # before the new start (fake telemetry coverage), and keyrot's state would refer to tickets and
-  # keys of a world that no longer exists. Truncate (not delete) the log: SFTPGo keeps appending
-  # to the same file, and its 0666 mode stays.
+  # keys of a world that no longer exists. Empty the log only with the gateway stopped: SFTPGo
+  # does not open it with O_APPEND, so emptied under a live gateway it goes on writing at its old
+  # offset and the file restarts with a hole of NULs (what `logrotate copytruncate` does; keyrot
+  # copes, but the world should not do it). Truncating keeps the file and its 0666 mode.
+  "${COMPOSE[@]}" stop gateway >/dev/null
   : >"$STATE_DIR/gateway-logs/sftpgo.log"
+  "${COMPOSE[@]}" up -d --wait gateway >/dev/null
   rm -rf "$STATE_DIR/keyrot"
   "$WORLD_BIN" clock --scenario "$WORLD_DIR/scenario.yaml" --out "$SIM_DIR/clock.json" ${SIM_START:+--sim-start "$SIM_START"}
   "$WORLD_BIN" seed --api "$API_URL" --state "$STATE_DIR" --partners "$PARTNERS_DIR" \

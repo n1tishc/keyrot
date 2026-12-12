@@ -380,3 +380,21 @@ func TestAttachDefender(t *testing.T) {
 		t.Errorf("cobalt findings %v", got["cobalt"])
 	}
 }
+
+// A log emptied under a live writer (copytruncate) starts with megabytes of NULs; a corrupt
+// writer can leave one enormous line. Neither may hide the logins around them.
+func TestParseLoginsSurvivesHolesAndJunk(t *testing.T) {
+	rec := func(at string) string {
+		return `{"level":"info","time":"2026-12-12T` + at + `","sender":"login","ip":"172.30.0.22","username":"cobalt","method":"publickey: SHA256:abc:c (ssh-ed25519)","protocol":"SSH"}`
+	}
+	log := strings.Repeat("\x00", 5<<20) + rec("08:00:00.000") + "\n" +
+		strings.Repeat("x", 3<<20) + "\n" +
+		rec("09:00:00.000") + "\n" + rec("10:00:00.000") // last line without newline: still parsed
+	ls, err := ParseLogins(strings.NewReader(log))
+	if err != nil || len(ls) != 3 {
+		t.Fatalf("logins %d err %v", len(ls), err)
+	}
+	if ls[0].Time.Hour() != 8 || ls[1].Time.Hour() != 9 || ls[2].Time.Hour() != 10 {
+		t.Errorf("times: %v %v %v", ls[0].Time, ls[1].Time, ls[2].Time)
+	}
+}

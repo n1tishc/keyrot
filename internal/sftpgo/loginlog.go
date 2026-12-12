@@ -2,6 +2,7 @@ package sftpgo
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"io"
 	"os"
@@ -43,8 +44,7 @@ type logLine struct {
 // Lines that are not login records (or not JSON) are skipped.
 func ParseLogins(r io.Reader) ([]Login, error) {
 	var out []Login
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	sc := LogLines(r)
 	for sc.Scan() {
 		var l logLine
 		if json.Unmarshal(sc.Bytes(), &l) != nil || l.Sender != "login" || l.Username == "" {
@@ -61,6 +61,46 @@ func ParseLogins(r io.Reader) ([]Login, error) {
 		out = append(out, lg)
 	}
 	return out, sc.Err()
+}
+
+// maxLogLine is longer than any real log record; a longer "line" is junk and is skipped.
+const maxLogLine = 1 << 20
+
+// LogLines splits a log into lines the way a log reader must survive real files:
+//   - Runs of NUL bytes are skipped. `logrotate copytruncate` (or anyone emptying a log the
+//     writer still has open without O_APPEND) leaves the writer at its old offset, so the file
+//     restarts with a hole of NULs as long as the old content, followed by the new lines.
+//   - A line longer than 1 MiB is dropped, not fatal: one bad line must not blind the whole read.
+func LogLines(r io.Reader) *bufio.Scanner {
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 0, 64*1024), 2*maxLogLine)
+	discarding := false // inside an over-long line: drop until its newline
+	sc.Split(func(data []byte, atEOF bool) (int, []byte, error) {
+		if !discarding {
+			if n := len(data) - len(bytes.TrimLeft(data, "\x00")); n > 0 {
+				return n, nil, nil
+			}
+		}
+		if i := bytes.IndexByte(data, '\n'); i >= 0 {
+			if discarding {
+				discarding = false
+				return i + 1, nil, nil
+			}
+			return i + 1, bytes.TrimRight(data[:i], "\r"), nil
+		}
+		if len(data) > maxLogLine {
+			discarding = true
+			return len(data), nil, nil
+		}
+		if atEOF && len(data) > 0 && !discarding {
+			return len(data), data, nil
+		}
+		if atEOF {
+			return len(data), nil, nil
+		}
+		return 0, nil, nil
+	})
+	return sc
 }
 
 // ReadLogins parses a log file. A missing file is not an error: it means no telemetry yet.
