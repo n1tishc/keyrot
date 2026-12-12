@@ -57,3 +57,27 @@ func TestParseRejectsBadGateways(t *testing.T) {
 		})
 	}
 }
+
+func TestParseVendorManagedEndpoint(t *testing.T) {
+	inv, err := Parse([]byte(`
+endpoints:
+  - name: atlas
+    host: 127.0.0.1
+    port: 2501
+    account: acme
+    backend: vendor
+    vendor_managed:
+      desk_url: http://127.0.0.1:8500
+      transfer_log: .state/outbound/transfers.jsonl
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, _ := inv.Endpoint("atlas")
+	if !e.IsVendorManaged() || e.VendorManaged.FailureBudget != 2 || e.VendorManaged.FailureWindowDays != 5 || e.VendorManaged.Campaign.RemindAfterDays != 3 {
+		t.Fatalf("defaults: %+v %+v", e, e.VendorManaged)
+	}
+	if _, err := Parse([]byte("endpoints:\n  - {name: x, host: h, account: a, backend: vendor}\n")); err == nil {
+		t.Fatal("vendor backend without desk_url and transfer_log accepted")
+	}
+}

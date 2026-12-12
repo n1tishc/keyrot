@@ -5,6 +5,7 @@ package world
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -52,5 +53,26 @@ func TestOurJobsReachEveryVendor(t *testing.T) {
 			continue
 		}
 		c.Close()
+	}
+}
+
+// TestVendorEndpointsAreVendorManaged: keyrot audits our keys on the vendors from its own key
+// store (no access to the vendors' key lists), and refuses to rotate them itself.
+func TestVendorEndpointsAreVendorManaged(t *testing.T) {
+	out, code := keyrot(t, "audit", "--json")
+	if code != 2 {
+		t.Fatalf("audit exit %d (want 2: seeded violations)\n%s", code, out)
+	}
+	for _, want := range []string{`"endpoint": "atlas"`, "WEAK_KEY_SIZE", `"endpoint": "bering"`, "KEY_TOO_OLD"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("audit misses %s", want)
+		}
+	}
+	if strings.Contains(out, `"endpoint": "corvid"`) {
+		t.Error("corvid's key is fine, but audit flags it")
+	}
+	out, code = keyrot(t, "rotate", "--host", "atlas")
+	if code == 0 || !strings.Contains(out, "vendor-managed") {
+		t.Fatalf("rotate on a vendor-managed endpoint: exit %d\n%s", code, out)
 	}
 }

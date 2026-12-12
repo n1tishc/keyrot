@@ -58,9 +58,12 @@ type Endpoint struct {
 	//   "aws-transfer"              - AWS Transfer Family service-managed user (see AWSTransfer)
 	//   "ssm"                       - authorized_keys on a server we operate, edited through AWS
 	//                                 Systems Manager Run Command (see SSM)
-	Backend     string       `yaml:"backend"`
-	AWSTransfer *AWSTransfer `yaml:"aws_transfer"`
-	SSM         *SSMNode     `yaml:"ssm"`
+	Backend string `yaml:"backend"`
+	// VendorManaged: backend "vendor". The vendor's own admins hold the key store on their server;
+	// we can only ask them, by ticket, to add or remove our key.
+	VendorManaged *VendorManaged `yaml:"vendor_managed"`
+	AWSTransfer   *AWSTransfer   `yaml:"aws_transfer"`
+	SSM           *SSMNode       `yaml:"ssm"`
 
 	// PasswordFile holds the FTPS login password (FTPS sends USER/PASS inside TLS as well as
 	// the client certificate). The file must be 0600.
@@ -106,7 +109,23 @@ const (
 	BackendAuthorizedKeys = "authorized_keys"
 	BackendAWSTransfer    = "aws-transfer"
 	BackendSSM            = "ssm"
+	BackendVendor         = "vendor" // keys changed only by the vendor, on our request (keyrot campaign)
 )
+
+// VendorManaged configures an endpoint whose key store only the vendor can change.
+type VendorManaged struct {
+	DeskURL     string `yaml:"desk_url"`     // where we raise key-change tickets with the vendor
+	TransferLog string `yaml:"transfer_log"` // our MFT's outbound transfer log (JSON lines, internal/outlog)
+	// FailureBudget is how many failed logins (our verification logins plus our own jobs') keyrot
+	// tolerates against this vendor within FailureWindowDays before it stops probing. The vendor's
+	// brute-force threshold is not ours to see, so this is set conservatively below it.
+	FailureBudget     int              `yaml:"failure_budget"`
+	FailureWindowDays int              `yaml:"failure_window_days"`
+	Campaign          CampaignSettings `yaml:"campaign"`
+}
+
+// IsVendorManaged reports whether only the vendor can change the endpoint's key store.
+func (e Endpoint) IsVendorManaged() bool { return e.Backend == BackendVendor }
 
 // SSMNode locates a managed node (EC2 "i-…" or hybrid "mi-…") for the ssm backend.
 type SSMNode struct {
@@ -242,6 +261,15 @@ func (inv *Inventory) applyDefaults() {
 		if inv.Endpoints[i].Backend == "" {
 			inv.Endpoints[i].Backend = BackendAuthorizedKeys
 		}
+		if vm := inv.Endpoints[i].VendorManaged; vm != nil {
+			if vm.FailureBudget == 0 {
+				vm.FailureBudget = 2
+			}
+			if vm.FailureWindowDays == 0 {
+				vm.FailureWindowDays = 5
+			}
+			vm.Campaign.applyDefaults()
+		}
 	}
 	for i := range inv.Gateways {
 		inv.Gateways[i].applyDefaults()
@@ -283,6 +311,12 @@ func (inv *Inventory) validate() error {
 		case BackendSSM:
 			if e.SSM == nil || e.SSM.Region == "" || e.SSM.InstanceID == "" {
 				errs = append(errs, fmt.Errorf("%s: backend ssm needs ssm.region and ssm.instance_id", where))
+			}
+		case BackendVendor:
+			if vm := e.VendorManaged; vm == nil || vm.DeskURL == "" || vm.TransferLog == "" {
+				errs = append(errs, fmt.Errorf("%s: backend vendor needs vendor_managed.desk_url and vendor_managed.transfer_log", where))
+			} else if err := vm.Campaign.validate(); err != nil {
+				errs = append(errs, fmt.Errorf("%s: vendor_managed.campaign: %w", where, err))
 			}
 		default:
 			errs = append(errs, fmt.Errorf("%s: unknown backend %q", where, e.Backend))

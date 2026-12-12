@@ -82,6 +82,23 @@ never blocks or rolls back another. Endpoints outside their rotation_window are 
 			if err != nil {
 				return err
 			}
+			// A vendor-managed key store is the vendor's to change: rotate would have to edit it.
+			var own []inventory.Endpoint
+			for _, e := range endpoints {
+				if !e.IsVendorManaged() {
+					own = append(own, e)
+					continue
+				}
+				if !o.all {
+					return fmt.Errorf("endpoint %s is vendor-managed: only %s's admins can change the keys on it; "+
+						"use: keyrot campaign start --endpoint %s", e.Name, orNone(e.Vendor), e.Name)
+				}
+				fmt.Fprintf(cmd.ErrOrStderr(), "skipping %s: vendor-managed (keyrot campaign start --endpoint %s)\n", e.Name, e.Name)
+			}
+			if len(own) == 0 {
+				return fmt.Errorf("no endpoint keyrot can rotate itself: every selected endpoint is vendor-managed (keyrot campaign)")
+			}
+			endpoints = own
 			if o.account != "" {
 				for _, e := range endpoints {
 					if e.Account != o.account {

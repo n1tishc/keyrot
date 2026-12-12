@@ -93,7 +93,11 @@ func (g *Gateway) applyDefaults() {
 	if g.SFTPPort == 0 {
 		g.SFTPPort = 22
 	}
-	c, d := &g.Campaign, DefaultCampaign
+	g.Campaign.applyDefaults()
+}
+
+func (c *CampaignSettings) applyDefaults() {
+	d := DefaultCampaign
 	for _, f := range []struct {
 		v   *int
 		def int
@@ -103,6 +107,13 @@ func (g *Gateway) applyDefaults() {
 			*f.v = f.def
 		}
 	}
+}
+
+func (c CampaignSettings) validate() error {
+	if c.QuietDays < 1 || c.RemindAfterDays < 1 || c.EscalateAfterDays <= c.RemindAfterDays || c.StuckAfterDays <= c.EscalateAfterDays || c.VerifyHours < 1 {
+		return errors.New("need quiet_days >= 1 and remind < escalate < stuck days")
+	}
+	return nil
 }
 
 func (g Gateway) validate(i int) []error {
@@ -131,8 +142,8 @@ func (g Gateway) validate(i int) []error {
 			errs = append(errs, fmt.Errorf("%s: desk_url must be an http(s) URL", where))
 		}
 	}
-	if c := g.Campaign; c.QuietDays < 1 || c.RemindAfterDays < 1 || c.EscalateAfterDays <= c.RemindAfterDays || c.StuckAfterDays <= c.EscalateAfterDays || c.VerifyHours < 1 {
-		errs = append(errs, fmt.Errorf("%s: campaign: need quiet_days >= 1 and remind < escalate < stuck days", where))
+	if err := g.Campaign.validate(); err != nil {
+		errs = append(errs, fmt.Errorf("%s: campaign: %w", where, err))
 	}
 	seen := map[string]bool{}
 	for j, p := range g.Partners {

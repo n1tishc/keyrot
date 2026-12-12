@@ -1,12 +1,20 @@
-# keyrot world inventory: the INBOUND side. Trading partners log in to our MFT gateway (SFTPGo,
-# standing in for Axway SecureTransport). Partners own their private keys; keyrot sees only the
-# public keys on each account (admin API) and which key every login used (the gateway's log).
+# keyrot world inventory.
 #
-# Use with:  ./bin/keyrot -i world/inventory.yaml gateway scan | gateway audit
+# INBOUND (gateways): trading partners log in to our MFT gateway (SFTPGo, standing in for Axway
+# SecureTransport). Partners own their private keys; keyrot sees only the public keys on each
+# account (admin API) and which key every login used (the gateway's log).
+#
+# OUTBOUND (endpoints, backend: vendor): we send files to vendors that run their own servers. We
+# own our private keys (keys_dir); only each vendor's admins can change the keys on our account
+# there, so keyrot asks them by ticket and proves every step with real logins of its own, through
+# the same egress as our scheduled jobs.
+#
+# Use with:  ./bin/keyrot -i world/inventory.yaml gateway scan | gateway audit | scan | campaign ...
 
 settings:
   state_dir: .state/keyrot          # keyrot's SQLite + audit log for the world (gitignored)
-  keys_dir: .state/keyrot/keys      # unused inbound (partners hold the keys); kept out of lab/
+  keys_dir: .state/keys             # OUR private keys for the vendors; <vendor>.current is what our jobs use
+  known_hosts: .state/known_hosts   # the vendors' host keys, as they gave them to us at onboarding
   sim_clock: .sim/clock.json        # the world's scaled clock: "now" and all gateway times are sim time
 
 policy:
@@ -52,3 +60,35 @@ gateways:
       - account: granite
         partner: Granite Retail
         contact: edi-onboarding@granite-retail.example   # onboarding in progress
+
+# Vendors we send files to (outbound). keyrot reaches each through our egress (127.0.0.1:250x),
+# the same IP our scheduled jobs use, which is the only IP the vendor accepts us from.
+endpoints:
+  - name: atlas
+    vendor: Atlas Payments
+    contact: sftp-ops@atlas-payments.example
+    host: 127.0.0.1
+    port: 2501
+    account: acme
+    backend: vendor
+    vendor_managed: &vendor_managed
+      desk_url: http://127.0.0.1:8500                 # their support desk
+      transfer_log: .state/outbound/transfers.jsonl   # our MFT's outbound transfer log
+      failure_budget: 2      # failed logins against one vendor (ours + our jobs') before keyrot stops probing
+      failure_window_days: 5
+  - name: bering
+    vendor: Bering Customs Brokers
+    contact: edi-support@bering-customs.example
+    host: 127.0.0.1
+    port: 2502
+    account: acme-edi
+    backend: vendor
+    vendor_managed: *vendor_managed
+  - name: corvid
+    vendor: Corvid Logistics
+    contact: ops-desk@corvid-logistics.example
+    host: 127.0.0.1
+    port: 2503
+    account: acme
+    backend: vendor
+    vendor_managed: *vendor_managed

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"sync"
 	"text/tabwriter"
@@ -33,6 +34,8 @@ type scanResult struct {
 	Error       string        `json:"error,omitempty"`
 	ErrorKind   string        `json:"error_kind,omitempty"`
 	Protocol    string        `json:"protocol"`
+	// VendorManaged: the vendor's key list is not visible to us; Keys holds only our own key.
+	VendorManaged bool `json:"vendor_managed,omitempty"`
 	// ServerCertNotAfter is when the vendor's TLS server certificate expires (ftps).
 	ServerCertNotAfter *time.Time `json:"server_cert_not_after,omitempty"`
 }
@@ -176,6 +179,9 @@ func scanEndpoint(ctx context.Context, g *globalOpts, inv *inventory.Inventory, 
 	if e.IsSSM() {
 		return scanSSM(ctx, e, res)
 	}
+	if e.IsVendorManaged() {
+		return scanVendor(ctx, g, inv, e, signer, res)
+	}
 
 	client, err := g.dialWith(ctx, inv, e, signer)
 	if err != nil {
@@ -207,6 +213,39 @@ func scanEndpoint(ctx context.Context, g *globalOpts, inv *inventory.Inventory, 
 		}
 	}
 	return res
+}
+
+// scanVendor: only the vendor can see the keys on our account there, so a scan proves what we
+// can prove: our current key still logs in (one login: through the same egress as our jobs), and
+// which key that is. It never lists the vendor's key store; there is nothing to list.
+func scanVendor(ctx context.Context, g *globalOpts, inv *inventory.Inventory, e inventory.Endpoint, signer ssh.Signer, res scanResult) scanResult {
+	res.VendorManaged = true
+	sk := ourKey(inv, e, signer)
+	client, err := g.dialWith(ctx, inv, e, signer)
+	if err != nil {
+		res.Error, res.ErrorKind = err.Error(), sshx.ErrorKind(err)
+		return res
+	}
+	defer client.Close()
+	res.HostKey = ssh.FingerprintSHA256(client.HostKey)
+	res.Keys = append(res.Keys, sk)
+	return res
+}
+
+// ourKey describes the client key an endpoint uses now, from our own key store (its .pub file
+// carries the comment, and so the created= date).
+func ourKey(inv *inventory.Inventory, e inventory.Endpoint, signer ssh.Signer) scannedKey {
+	pub := signer.PublicKey()
+	sk := scannedKey{Line: 1, Fingerprint: ssh.FingerprintSHA256(pub), Type: pub.Type(), InUse: true}
+	sk.Bits = sshx.KeyBits(pub)
+	if _, path, err := sshx.LoadSigner(inv.CurrentKeyPath(e)); err == nil {
+		if b, err := os.ReadFile(path + ".pub"); err == nil {
+			if _, c, _, _, err := ssh.ParseAuthorizedKey(b); err == nil {
+				sk.Comment = c
+			}
+		}
+	}
+	return sk
 }
 
 // scanTransferFamily lists a Transfer Family user's keys through the API (there is no
@@ -300,7 +339,11 @@ func printScan(w io.Writer, r scanResult) {
 	if r.Protocol == inventory.ProtocolFTPS || r.Protocol == inventory.ProtocolAS2 {
 		fmt.Fprintf(w, "  %d trusted certificate(s) in the partner's trust list   (* = certificate keyrot currently uses)\n\n", len(r.Keys))
 	} else {
-		fmt.Fprintf(w, "  %d authorized key(s)   (* = key keyrot currently authenticates with)\n\n", len(r.Keys))
+		if r.VendorManaged {
+			fmt.Fprintf(w, "  our key, which still logs in (vendor-managed: only the vendor can list the keys on this account)\n\n")
+		} else {
+			fmt.Fprintf(w, "  %d authorized key(s)   (* = key keyrot currently authenticates with)\n\n", len(r.Keys))
+		}
 	}
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, "  \tLINE\tTYPE\tBITS\tFINGERPRINT\tCOMMENT")
