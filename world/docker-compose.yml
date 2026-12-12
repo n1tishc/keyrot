@@ -8,7 +8,7 @@
 #                                                   -> http://127.0.0.1:8500
 #   partner-<name>    one container per trading partner, at its own fixed IP: its servers send
 #                     files on a schedule with their own private keys; its people answer tickets
-#                     in office hours (world/scenario.yaml)
+#                     in office hours (world/scenario.yaml, or a pack in world/scenarios/)
 #
 # The OUTBOUND side: vendors we send files to.
 #   vendor-<name>     SFTPGo 2.8.0 - each vendor's OWN server, with an account for us. Only the
@@ -153,7 +153,7 @@ services:
       world: {ipv4_address: 172.30.0.34}
     volumes:
       - ./.vendors:/vendors
-      - ./scenario.yaml:/scenario.yaml:ro
+      - ./.sim/scenario.yaml:/scenario.yaml:ro   # the active scenario, resolved (world.sh seed)
       - ./.sim:/sim:ro
 
   egress:
@@ -173,7 +173,7 @@ services:
       - ./.state/keys:/keys:ro             # OUR key store: keyrot moves <vendor>.current at cutover
       - ./.state/known_hosts:/known_hosts:ro
       - ./.state/outbound:/log            # our outbound transfer log (keyrot reads it)
-      - ./scenario.yaml:/scenario.yaml:ro
+      - ./.sim/scenario.yaml:/scenario.yaml:ro   # the active scenario, resolved (world.sh seed)
       - ./.sim:/sim:ro
 
   partner-borealis:
@@ -184,7 +184,7 @@ services:
     volumes:
       - ./.partners/borealis:/partner
       - ./.partners/known_hosts:/known_hosts:ro
-      - ./scenario.yaml:/scenario.yaml:ro
+      - ./.sim/scenario.yaml:/scenario.yaml:ro   # the active scenario, resolved (world.sh seed)
       - ./.sim:/sim:ro
 
   partner-cobalt:
@@ -195,7 +195,7 @@ services:
     volumes:
       - ./.partners/cobalt:/partner
       - ./.partners/known_hosts:/known_hosts:ro
-      - ./scenario.yaml:/scenario.yaml:ro
+      - ./.sim/scenario.yaml:/scenario.yaml:ro   # the active scenario, resolved (world.sh seed)
       - ./.sim:/sim:ro
 
   partner-delta:
@@ -206,7 +206,7 @@ services:
     volumes:
       - ./.partners/delta:/partner
       - ./.partners/known_hosts:/known_hosts:ro
-      - ./scenario.yaml:/scenario.yaml:ro
+      - ./.sim/scenario.yaml:/scenario.yaml:ro   # the active scenario, resolved (world.sh seed)
       - ./.sim:/sim:ro
 
   partner-echo:
@@ -217,7 +217,7 @@ services:
     volumes:
       - ./.partners/echo:/partner
       - ./.partners/known_hosts:/known_hosts:ro
-      - ./scenario.yaml:/scenario.yaml:ro
+      - ./.sim/scenario.yaml:/scenario.yaml:ro   # the active scenario, resolved (world.sh seed)
       - ./.sim:/sim:ro
 
   partner-fjord:
@@ -228,7 +228,7 @@ services:
     volumes:
       - ./.partners/fjord:/partner
       - ./.partners/known_hosts:/known_hosts:ro
-      - ./scenario.yaml:/scenario.yaml:ro
+      - ./.sim/scenario.yaml:/scenario.yaml:ro   # the active scenario, resolved (world.sh seed)
       - ./.sim:/sim:ro
 
 networks:

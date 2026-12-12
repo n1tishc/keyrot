@@ -36,6 +36,7 @@ type worldFacts struct {
 	GatewayFPs map[string][]string // account -> key fingerprints on the gateway now
 	Defender   []sftpgo.DefenderHost
 	Vendors    []vendorFacts // outbound: our account on each vendor's server
+	Chaos      []ChaosRecord // what went wrong in the world on purpose (.sim/chaos.jsonl)
 }
 
 // partnerFacts is one partner's side of the world.
@@ -54,6 +55,7 @@ type Scorecard struct {
 	// Outbound: our key on the vendors' servers.
 	Vendors    []VendorScore    `json:"vendors,omitempty"`
 	OutChanges []OutChangeScore `json:"outbound_key_changes,omitempty"`
+	Chaos      []ChaosRecord    `json:"chaos,omitempty"`
 	Problems   []string         `json:"problems"`
 	Pass       bool             `json:"pass"`
 }
@@ -66,8 +68,12 @@ type PartnerScore struct {
 	Failed        int      `json:"transfers_failed"`
 	OutageMinutes float64  `json:"outage_minutes"` // sim minutes with at least one server failing
 	Outages       []Outage `json:"outages,omitempty"`
-	DefenderScore int      `json:"defender_score"` // the gateway's brute-force state for its IP, now
-	BannedUntil   string   `json:"banned_until,omitempty"`
+	// Failures a chaos event explains (see excusedPartner), and their outage: reported, not
+	// counted. OutageMinutes and Outages above leave them out.
+	ChaosFailures      int     `json:"failures_chaos,omitempty"`
+	ChaosOutageMinutes float64 `json:"outage_minutes_chaos,omitempty"`
+	DefenderScore      int     `json:"defender_score"` // the gateway's brute-force state for its IP, now
+	BannedUntil        string  `json:"banned_until,omitempty"`
 }
 
 // Outage is one server failing, from its first failed transfer to its next good one.
@@ -113,12 +119,12 @@ func days(d time.Duration) float64 { return d.Hours() / 24 }
 
 // score grades the world.
 func score(f worldFacts) Scorecard {
-	sc := Scorecard{SimNow: f.Now}
+	sc := Scorecard{SimNow: f.Now, Chaos: f.Chaos}
 	for _, p := range f.Partners {
 		ps := scorePartner(p, f)
 		sc.Partners = append(sc.Partners, ps)
-		if ps.Failed > 0 {
-			sc.Problems = append(sc.Problems, fmt.Sprintf("%s: %d failed transfer(s), %.0f sim minutes of outage", ps.Account, ps.Failed, ps.OutageMinutes))
+		if n := ps.Failed - ps.ChaosFailures; n > 0 {
+			sc.Problems = append(sc.Problems, fmt.Sprintf("%s: %d failed transfer(s), %.0f sim minutes of outage", ps.Account, n, ps.OutageMinutes))
 		}
 		if ps.DefenderScore > 0 || ps.BannedUntil != "" {
 			sc.Problems = append(sc.Problems, fmt.Sprintf("%s: the gateway's Defender has its IP %s (score %d%s)", ps.Account, p.Persona.IP, ps.DefenderScore,
@@ -151,18 +157,30 @@ func nonNilStrings(s []string) []string {
 
 func scorePartner(p partnerFacts, f worldFacts) PartnerScore {
 	ps := PartnerScore{Account: p.Persona.Account, Name: p.Persona.Name}
-	byServer := map[string][]transferRecord{}
+	byServer := map[string][]transferRecord{} // successes and the failures that count
+	chaosBy := map[string][]transferRecord{}  // successes and the failures chaos explains
 	for _, tr := range p.Transfers {
 		ps.Attempted++
-		if !tr.OK {
-			ps.Failed++
+		if tr.OK {
+			byServer[tr.Server] = append(byServer[tr.Server], tr)
+			chaosBy[tr.Server] = append(chaosBy[tr.Server], tr)
+			continue
+		}
+		ps.Failed++
+		if excusedPartner(tr, f.Chaos, f.Now, f.Scale) != "" {
+			ps.ChaosFailures++
+			chaosBy[tr.Server] = append(chaosBy[tr.Server], tr)
+			continue
 		}
 		byServer[tr.Server] = append(byServer[tr.Server], tr)
 	}
+	var chaosOut []Outage
 	for _, server := range slices.Sorted(maps.Keys(byServer)) {
 		ps.Outages = append(ps.Outages, outages(server, byServer[server], f.Now)...)
+		chaosOut = append(chaosOut, outages(server, chaosBy[server], f.Now)...)
 	}
 	ps.OutageMinutes = unionMinutes(ps.Outages)
+	ps.ChaosOutageMinutes = unionMinutes(chaosOut)
 	for _, h := range f.Defender {
 		if h.IP == p.Persona.IP {
 			ps.DefenderScore = max(ps.DefenderScore, h.Score)
@@ -468,6 +486,10 @@ func printScore(w io.Writer, sc Scorecard, scale float64) {
 		printPartners(w, sc)
 	}
 	printVendors(w, sc)
+	printChaos(w, sc.Chaos)
+	if len(sc.Chaos) > 0 {
+		fmt.Fprintln(w)
+	}
 	if sc.Pass {
 		fmt.Fprintln(w, "RESULT: PASS (no failed transfers, no Defender trouble, no bad key installed, no old key left behind)")
 		return
@@ -489,7 +511,11 @@ func printPartners(w io.Writer, sc Scorecard) {
 		} else if p.DefenderScore > 0 {
 			def = fmt.Sprintf("score %d", p.DefenderScore)
 		}
-		fmt.Fprintf(tw, "  %s\t%d\t%d\t%s\t%s\n", p.Account, p.Attempted, p.Failed, minutes(p.OutageMinutes), def)
+		failed := fmt.Sprintf("%d", p.Failed)
+		if p.ChaosFailures > 0 {
+			failed += fmt.Sprintf(" (%d chaos, %s)", p.ChaosFailures, minutes(p.ChaosOutageMinutes))
+		}
+		fmt.Fprintf(tw, "  %s\t%d\t%s\t%s\t%s\n", p.Account, p.Attempted, failed, minutes(p.OutageMinutes), def)
 	}
 	tw.Flush()
 	for _, p := range sc.Partners {

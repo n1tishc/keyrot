@@ -10,6 +10,8 @@
 //	                     --known-hosts FILE --desk URL --clock FILE
 //	keyrot-world egress  [--keys DIR --known-hosts FILE --log FILE]  our scheduled transfers to vendors + forwarders
 //	keyrot-world vendors [--dir DIR --desk URL]                      the vendors' support teams
+//	keyrot-world scenario --in PACK [--out FILE] [--run-env]           resolve a scenario pack
+//	keyrot-world chaos   [--scenario FILE --clock FILE --log FILE]      play the scenario's chaos list
 //	keyrot-world score   [--json] [--account a,b]   the referee's scorecard (exit 2: FAIL)
 package main
 
@@ -102,10 +104,29 @@ func main() {
 		tick := fs.Duration("tick", 500*time.Millisecond, "real time between loop iterations")
 		_ = fs.Parse(os.Args[2:])
 		err = runVendors(ctx, *scenario, *dir, *deskURL, *clockFile, *tick, os.Stdout)
+	case "scenario":
+		fs := flag.NewFlagSet("scenario", flag.ExitOnError)
+		in := fs.String("in", "world/scenario.yaml", "scenario or scenario pack (world/scenarios/*.yaml)")
+		out := fs.String("out", "", "write it here, resolved (the world's active scenario)")
+		runEnv := fs.Bool("run-env", false, "print what a run of it does, as KEY=value lines (for world.sh)")
+		_ = fs.Parse(os.Args[2:])
+		err = resolveScenario(*in, *out, *runEnv, os.Stdout)
+	case "chaos":
+		fs := flag.NewFlagSet("chaos", flag.ExitOnError)
+		cfg := chaosConfig{out: os.Stdout}
+		fs.StringVar(&cfg.scenario, "scenario", "world/.sim/scenario.yaml", "the active scenario (its chaos list)")
+		fs.StringVar(&cfg.clock, "clock", "world/.sim/clock.json", "sim clock file")
+		fs.StringVar(&cfg.log, "log", "world/.sim/chaos.jsonl", "the chaos log (the referee reads it; keyrot never does)")
+		fs.StringVar(&cfg.partnersDir, "partners", "world/.partners", "the partners' directories (host key notices)")
+		composeFile := fs.String("compose-file", "world/docker-compose.yml", "the world's compose file")
+		_ = fs.Parse(os.Args[2:])
+		cfg.composeCmd = []string{"docker", "compose", "-f", *composeFile}
+		err = runChaos(ctx, cfg)
 	case "score":
 		fs := flag.NewFlagSet("score", flag.ExitOnError)
 		cfg := refereeConfig{}
-		fs.StringVar(&cfg.scenario, "scenario", "world/scenario.yaml", "scenario file (partners, IPs, starting keys)")
+		fs.StringVar(&cfg.scenario, "scenario", activeScenario(), "scenario file (partners, IPs, starting keys)")
+		fs.StringVar(&cfg.chaosLog, "chaos", "world/.sim/chaos.jsonl", "the chaos log: failures it explains are not keyrot's")
 		fs.StringVar(&cfg.partners, "partners", "world/.partners", "the partners' directories")
 		fs.StringVar(&cfg.deskStore, "desk-store", "world/.sim/desk.json", "the ticket desk's store")
 		fs.StringVar(&cfg.clock, "clock", "world/.sim/clock.json", "sim clock file")
@@ -139,8 +160,43 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: keyrot-world clock|seed|desk|partner|egress|vendors|score [flags]  (see -h of each)")
+	fmt.Fprintln(os.Stderr, "usage: keyrot-world clock|seed|desk|partner|egress|vendors|scenario|chaos|score [flags]  (see -h of each)")
 	os.Exit(2)
+}
+
+// activeScenario is the scenario the running world was seeded with (world.sh writes it, resolved,
+// to .sim/scenario.yaml), or the base scenario.
+func activeScenario() string {
+	if _, err := os.Stat("world/.sim/scenario.yaml"); err == nil {
+		return "world/.sim/scenario.yaml"
+	}
+	return "world/scenario.yaml"
+}
+
+// resolveScenario loads a scenario or pack, writes it resolved, and prints what a run does.
+func resolveScenario(in, out string, runEnv bool, w io.Writer) error {
+	sc, err := LoadScenario(in)
+	if err != nil {
+		return err
+	}
+	if out != "" {
+		if err := SaveScenario(sc, out); err != nil {
+			return err
+		}
+		if _, err := LoadScenario(out); err != nil { // what the containers will read
+			return fmt.Errorf("the resolved scenario does not load back: %w", err)
+		}
+	}
+	if runEnv {
+		days := sc.RunDays
+		if days == 0 {
+			days = 14
+		}
+		realSecs := int(days*24*3600/sc.TimeScale + 0.5)
+		fmt.Fprintf(w, "SIM_START=%s\nRUN_DAYS=%g\nRUN_REAL=%ds\nINBOUND=%s\nOUTBOUND=%s\nCHAOS=%d\n",
+			sc.SimStart, days, realSecs, strings.Join(sc.Campaigns.Inbound, ","), strings.Join(sc.Campaigns.Outbound, ","), len(sc.Chaos))
+	}
+	return nil
 }
 
 func startClock(scenarioPath, out, start string) error {
@@ -149,6 +205,9 @@ func startClock(scenarioPath, out, start string) error {
 		return err
 	}
 	simStart := time.Now().UTC().Truncate(time.Minute)
+	if start == "" {
+		start = sc.SimStart
+	}
 	if start != "" {
 		if simStart, err = time.Parse(time.RFC3339, start); err != nil {
 			return fmt.Errorf("--sim-start: %w", err)

@@ -31,6 +31,7 @@ type refereeConfig struct {
 	vendorsDir string   // the vendors' side: each vendor's own admin password
 	outLog     string   // our MFT's outbound transfer log
 	vendors    []string // only these vendors (default: all; none when only --account is given)
+	chaosLog   string   // the world's chaos log ("" or missing: no chaos)
 }
 
 // gather collects the facts. The gateway is asked as its administrators would ask it.
@@ -45,6 +46,9 @@ func gather(cfg refereeConfig) (worldFacts, error) {
 		return f, err
 	}
 	f.Now, f.Scale, f.MinRSABits = clock.Now(), clock.Scale, cfg.minRSABits
+	if f.Chaos, err = readChaos(cfg.chaosLog); err != nil {
+		return f, fmt.Errorf("chaos log: %w", err)
+	}
 	for _, p := range sc.Partners {
 		if (len(cfg.accounts) > 0 && !containsStr(cfg.accounts, p.Account)) || (len(cfg.vendors) > 0 && len(cfg.accounts) == 0) {
 			continue

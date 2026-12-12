@@ -157,7 +157,7 @@ func resetPartnerDir(dir string) error {
 	}
 	for _, e := range entries {
 		n := e.Name()
-		if n == "state.json" || n == "transfers.jsonl" || botKey.MatchString(n) {
+		if n == "state.json" || n == "transfers.jsonl" || n == acceptedHostKeys || n == hostKeyNotice || botKey.MatchString(n) {
 			if err := os.Remove(filepath.Join(dir, n)); err != nil {
 				return err
 			}

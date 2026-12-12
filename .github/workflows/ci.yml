@@ -163,11 +163,15 @@ jobs:
       - name: Inbound campaign, end to end (~10 min; keyrot changes Cobalt's key on its own; the referee scores it)
         run: make test-campaign
 
+      - name: Scenario pack bad-partner-week (~8 min; chaos included; the referee's PASS is the assertion)
+        run: make world SCENARIO=bad-partner-week
+
       - name: Gateway logs on failure
         if: failure()
         run: |
           ./bin/keyrot -i world/inventory.yaml campaign status --history || true
           ./bin/keyrot-world score || true
+          cat world/.sim/chaos.jsonl || true
           docker compose -f world/docker-compose.yml logs --no-color --tail=200
 
   world-outbound:

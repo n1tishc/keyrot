@@ -1,0 +1,11 @@
+# Scenario pack: inbound-migration. The demo story: every partner whose key is due, plus Cobalt
+# and Echo, moves to a new key on our gateway, each partner the way its people work (see
+# world/scenario.yaml): Borealis sends RSA-2048 first and asks whether the request is genuine
+# (answer it: keyrot campaign reply borealis "..."), Delta's key arrives mangled and one of its
+# servers is forgotten on the old key, Echo goes silent until escalated, Fjord switches late.
+#
+#   make world SCENARIO=inbound-migration      (14 sim days, about 14 real minutes)
+extends: ../scenario.yaml
+run_days: 14
+campaigns:
+  inbound: [due, cobalt, echo]

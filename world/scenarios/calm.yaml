@@ -1,0 +1,30 @@
+# Scenario pack: calm. Everyone does what the ticket asks, first time; nothing breaks.
+# The baseline: what a key change costs when nobody gets anything wrong (mostly planned waiting:
+# the notice period, proving the old key unused, the watch after removal).
+#
+#   make world SCENARIO=calm      (21 sim days, about 21 real minutes)
+extends: ../scenario.yaml
+run_days: 21
+campaigns:
+  inbound: [due, cobalt, echo]
+  outbound: [atlas, bering, corvid]
+
+partners:
+  - account: borealis
+    behaviors: {sends_weak_key: 0, asks_question: 0}
+  - account: delta
+    servers:   # the batch box is remembered: it switches with the rest
+      - {name: shipments, key: id_rsa4096, every: 4h}
+      - {name: legacy-batch, key: id_rsa2048_legacy, every: 7d}
+    behaviors: {mangled_key: 0}
+  - account: echo
+    behaviors: {goes_silent: 0}
+  - account: fjord
+    switch_delay: {min: 2h, p50: 1d, max: 2d}
+
+vendors:
+  - name: atlas
+    behaviors: {replaces_key: 0}
+  - name: bering
+    accepts: {types: [], min_rsa_bits: 0}
+    behaviors: {removes_when_escalated: 0}

@@ -281,6 +281,52 @@ fingerprints "as the vendor would send them".
 
 ---
 
+## Our gateway's host key changed (every partner fails at once)
+
+The same problem, the other way round: now **we** are the server whose host key the partners pinned.
+It happens when the gateway is rebuilt or restored without its host keys (a new image, a DR restore,
+a new node behind the load balancer). Every partner's client refuses us before it logs in, so:
+* the gateway's log shows **nothing**: no failed logins, because none were attempted, and no
+  Defender score;
+* partners call, mail or open tickets, and some say nothing at all;
+* `keyrot campaign status` shows inbound changes holding with "the partner itself has gone quiet".
+  That hold is deliberate: an old key's silence proves nothing while nothing gets through.
+
+**Prevent it:** back up the host keys with the gateway's configuration and restore them with it.
+Put a host-key check in the gateway's change checklist: compare the fingerprint it presents after
+the change with the one before (`ssh-keyscan -p 2400 127.0.0.1 | ssh-keygen -lf -`).
+
+**If it has happened:**
+1. Is it ours? Compare what the gateway presents with the fingerprints in the onboarding pack we
+   gave the partners. If they differ and nobody rebuilt the gateway, treat it as an incident: the
+   partners' clients are right to refuse.
+2. If the old host keys are in a backup, **put them back** and restart. That fixes every partner
+   at once, with nothing for them to do. It is the only fix that doesn't depend on 50 partners'
+   change calendars.
+3. If they are lost, send every partner the new fingerprints through the channel they trust for us
+   (the onboarding contact, by phone for banks), and log a ticket per partner. Expect each to take
+   its usual response time, longer for a bank in a freeze. Their transfers stay down until then.
+4. Don't pause the key-change campaigns: keyrot already holds removals for partners that went dark,
+   and resumes on its own once they log in again. Do not resume a removal by hand while a partner
+   is still dark.
+5. Afterwards, compare the partners' outage times with the time each accepted the new key. That
+   difference is what restoring the keys (step 2) would have saved.
+
+**World exercise:** `make world SCENARIO=bad-partner-week` rebuilds the gateway with new host keys on
+sim day 3. The referee reports the partners' failures as chaos (`gateway_host_key`) and counts any
+failed *login* in that time against the key changes.
+
+## A vendor's maintenance window
+
+Our jobs to the vendor time out, and keyrot's verification logins are inconclusive. keyrot stops
+logging in to that vendor until one of our jobs gets through again, then carries on. It halts only
+if a second login is inconclusive, or nothing gets through for two sim days; then it's no longer
+maintenance. Ask the vendor about the window or a block on our egress IP, and resume with
+`keyrot campaign resume --endpoint NAME "why"`. A timed-out job doesn't spend the probe budget
+and doesn't roll back a cutover: only a failed login says anything about our key.
+
+---
+
 <a id="rca-vendor-c-auth-failure"></a>
 ## RCA: vendor-c authentication failure (StrictModes)
 

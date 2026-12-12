@@ -1,0 +1,12 @@
+# Scenario pack: bank-freeze. The world starts the Monday before Borealis Bank's year-end change
+# freeze (2026-12-20 to 2027-01-03): the bank's people change nothing inside it, and its change
+# calendar needs 14 days' notice anyway. keyrot must wait it out without breaking anything: no
+# removal before the bank has switched, however long that takes; reminders and escalations,
+# but no outage. Cobalt (24x7, quick) runs alongside as the control.
+#
+#   make world SCENARIO=bank-freeze      (35 sim days, about 35 real minutes)
+extends: ../scenario.yaml
+sim_start: 2026-12-14T08:00:00Z
+run_days: 35
+campaigns:
+  inbound: [borealis, cobalt]

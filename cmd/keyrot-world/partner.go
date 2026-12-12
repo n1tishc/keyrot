@@ -53,6 +53,9 @@ type botState struct {
 	SentKey    map[string]string    `json:"sent_key"` // ticket -> key file last sent
 	SentWeak   map[string]bool      `json:"sent_weak"`
 	Draws      uint64               `json:"draws"` // random numbers used so far (replay after restart)
+	// HostKeyFixAt: the gateway's host key no longer matches what the partner was given; its
+	// people will look at the gateway team's notice then (sim).
+	HostKeyFixAt time.Time `json:"host_key_fix_at,omitzero"`
 }
 
 // pending is something the partner's people will do at Due (sim).
@@ -82,7 +85,11 @@ type bot struct {
 }
 
 func newBot(cfg botConfig) (*bot, error) {
-	hk, err := knownhosts.New(cfg.knownHosts)
+	kh := cfg.knownHosts
+	if _, err := os.Stat(filepath.Join(cfg.dir, acceptedHostKeys)); err == nil {
+		kh = filepath.Join(cfg.dir, acceptedHostKeys) // the gateway's host keys changed and the partner accepted the new ones
+	}
+	hk, err := knownhosts.New(kh)
 	if err != nil {
 		return nil, fmt.Errorf("known_hosts: %w", err)
 	}
@@ -150,6 +157,7 @@ func (b *bot) run(ctx context.Context) error {
 	lastPoll := time.Time{}
 	for {
 		now := b.cfg.clock.Now()
+		b.acceptHostKey(now)
 		b.transfers(now)
 		if time.Since(lastPoll) >= 2*b.cfg.tick || lastPoll.IsZero() {
 			if err := b.readTickets(ctx, now); err != nil {
@@ -182,6 +190,9 @@ func (b *bot) transfers(now time.Time) {
 		err := b.upload(s.Name, keyFile, &rec)
 		if err != nil {
 			rec.OK, rec.Error = false, err.Error()
+			if hostKeyChanged(err) {
+				b.hostKeyChanged(now)
+			}
 			wait := time.Duration(b.cfg.persona.RetryEvery)
 			if wait <= 0 {
 				wait = time.Duration(s.Every)
@@ -193,6 +204,51 @@ func (b *bot) transfers(now time.Time) {
 		}
 		b.record(rec)
 	}
+}
+
+// hostKeyChanged reports whether err is the gateway presenting a host key other than the one
+// the partner pinned (not an unknown host: a known one with a different key).
+func hostKeyChanged(err error) bool {
+	var ke *knownhosts.KeyError
+	return errors.As(err, &ke) && len(ke.Want) > 0
+}
+
+// hostKeyChanged: the partner's servers refuse the gateway. Someone notices, and looks at it
+// after the partner's usual response time, in its office hours.
+func (b *bot) hostKeyChanged(now time.Time) {
+	if !b.st.HostKeyFixAt.IsZero() {
+		return
+	}
+	b.st.HostKeyFixAt = b.cfg.persona.workTime(now.Add(b.draw(b.cfg.persona.ResponseTime)))
+	b.logf("the gateway's host key does not match the one we were given: our people will look at it %s",
+		b.st.HostKeyFixAt.Format("Mon 2 Jan 15:04"))
+}
+
+// acceptHostKey: the partner's people check the gateway team's notice (a real partner would
+// call to confirm the fingerprint) and put the new host keys in their known_hosts.
+func (b *bot) acceptHostKey(now time.Time) {
+	if b.st.HostKeyFixAt.IsZero() || now.Before(b.st.HostKeyFixAt) {
+		return
+	}
+	notice := filepath.Join(b.cfg.dir, hostKeyNotice)
+	data, err := os.ReadFile(notice)
+	if err != nil {
+		b.st.HostKeyFixAt = b.cfg.persona.workTime(now.Add(24 * time.Hour))
+		b.logf("no notice of new gateway host keys yet; looking again %s", b.st.HostKeyFixAt.Format("Mon 2 Jan 15:04"))
+		return
+	}
+	path := filepath.Join(b.cfg.dir, acceptedHostKeys)
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		b.logf("could not save the new host keys: %v", err)
+		return
+	}
+	hk, err := knownhosts.New(path)
+	if err != nil {
+		b.logf("the notice's host keys do not parse: %v", err)
+		return
+	}
+	b.hk, b.st.HostKeyFixAt = hk, time.Time{}
+	b.logf("accepted the gateway's new host keys, from its team's notice")
 }
 
 func (b *bot) upload(server, keyFile string, rec *transferRecord) error {

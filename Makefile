@@ -87,6 +87,11 @@ world-campaign: build ## Demo: reseed, start key changes (every due partner + Co
 	@echo "Watch: ./bin/keyrot -i world/inventory.yaml campaign status"
 	./bin/keyrot -i world/inventory.yaml campaign run --every 1s
 
+.PHONY: world
+world: build ## Run a scenario pack start to scorecard: make world SCENARIO=calm|bank-freeze|bad-partner-week|inbound-migration
+	@test -n "$(SCENARIO)" || { echo "usage: make world SCENARIO=<name>  (world/scenarios/*.yaml)"; exit 2; }
+	./world/world.sh run $(SCENARIO)
+
 .PHONY: world-score
 world-score: ## The referee's scorecard: what the partners saw (exit 2 on FAIL); keyrot's records are not used
 	@go build -o bin/keyrot-world ./cmd/keyrot-world

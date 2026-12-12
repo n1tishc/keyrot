@@ -44,6 +44,7 @@ type VendorScore struct {
 	// VendorCaused: failures that the vendor's own change caused and our side ended quickly (see
 	// vendorCaused). Reported, but not a problem.
 	VendorCaused  int      `json:"failures_vendor_caused,omitempty"`
+	ChaosFailures int      `json:"failures_chaos,omitempty"` // during the vendor's maintenance (excusedVendor); not counted
 	OutageMinutes float64  `json:"outage_minutes"`
 	Outages       []Outage `json:"outages,omitempty"`
 	DefenderScore int      `json:"defender_score"` // the vendor's brute-force state for our egress IP, now
@@ -118,11 +119,11 @@ func gatherVendors(sc *Scenario, vendorsDir, outLog string) ([]vendorFacts, erro
 // scoreVendors adds the outbound half to a scorecard.
 func scoreVendors(sc *Scorecard, f worldFacts) {
 	for _, vf := range f.Vendors {
-		vs := scoreVendor(vf, f.Now)
+		vs := scoreVendor(vf, f)
 		vs.VendorCaused = vendorCaused(vf, f.Tickets)
 		sc.Vendors = append(sc.Vendors, vs)
 		name := "vendor " + vs.Vendor
-		if n := vs.Failed - vs.VendorCaused; n > 0 {
+		if n := vs.Failed - vs.VendorCaused - vs.ChaosFailures; n > 0 {
 			sc.Problems = append(sc.Problems, fmt.Sprintf("%s: %d of our transfers failed, %.0f sim minutes of outage", name, n, vs.OutageMinutes))
 		}
 		switch {
@@ -159,14 +160,18 @@ func scoreVendors(sc *Scorecard, f worldFacts) {
 	}
 }
 
-func scoreVendor(vf vendorFacts, now time.Time) VendorScore {
-	v := vf.Vendor
+func scoreVendor(vf vendorFacts, f worldFacts) VendorScore {
+	v, now := vf.Vendor, f.Now
 	vs := VendorScore{Vendor: v.Name, Name: v.Display, Account: v.Account, KeysOnVendor: len(vf.KeysOn)}
 	var trs []transferRecord
 	for _, t := range vf.Transfers {
 		vs.Attempted++
 		if !t.OK {
 			vs.Failed++
+			if excusedVendor(t, v.Name, f.Chaos, now, f.Scale) != "" {
+				vs.ChaosFailures++
+				continue // the outage is the maintenance window's
+			}
 		}
 		trs = append(trs, transferRecord{SimTime: t.SimTime, Server: v.Name, OK: t.OK, Error: t.Error})
 	}
@@ -301,6 +306,9 @@ func printVendors(w io.Writer, sc Scorecard) {
 		failed := fmt.Sprintf("%d", v.Failed)
 		if v.VendorCaused > 0 {
 			failed += fmt.Sprintf(" (%d vendor-caused)", v.VendorCaused)
+		}
+		if v.ChaosFailures > 0 {
+			failed += fmt.Sprintf(" (%d maintenance)", v.ChaosFailures)
 		}
 		fmt.Fprintf(tw, "  %s\t%d\t%s\t%s\t%s\t%s\n", v.Vendor, v.Attempted, failed, minutes(v.OutageMinutes), def, keys)
 	}

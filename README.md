@@ -656,14 +656,21 @@ The rules (more in [ARCHITECTURE](docs/ARCHITECTURE.md#outbound-our-key-on-vendo
   the vendor replaced it: keyrot cuts over at once and tells the vendor. "Removed" is proven by one
   refused login.
 * **A probe budget.** We can't see the vendor's brute-force counter, so keyrot counts its own
-  failed logins (kept per vendor across key changes) plus our jobs' failures, and won't probe when
-  `failure_budget` is spent within `failure_window_days`.
-* **A cut handshake halts everything.** That is what a banned IP looks like, so keyrot stops and a
-  person takes over (`keyrot campaign resume --endpoint NAME "why"`).
+  failed logins (kept per vendor across key changes) plus our jobs' failed *logins*, and won't
+  probe when `failure_budget` is spent within `failure_window_days`. A job that timed out or found
+  the server down never reached authentication, so it doesn't count.
+* **An inconclusive login stops keyrot's logins.** A cut handshake or a timeout is what a banned IP
+  looks like, and also what a maintenance window looks like; keyrot can't tell them apart from its
+  own login. So it logs in again only after one of *our jobs* has got through, which proves the
+  path is open and the IP not blocked. A second inconclusive login in a row, or nothing getting
+  through for two sim days, halts the change and a person takes over
+  (`keyrot campaign resume --endpoint NAME "why"`).
 * **Our jobs fail on the old key: cut over without a probe.** It can't make anything worse, and the
   next job proves the new key.
 * **The fallback stays** until a production transfer used the new key and `verify_hours` passed;
-  if a job fails with the new key, the pointer goes back to the old one.
+  if a job fails *at authentication* with the new key, the pointer goes back to the old one. A job
+  that times out is the network's or the vendor's problem, not the key's: moving back would not
+  help it.
 * **Our MFT must follow the cutover.** A job that starts after the cutover with the old key halts
   the change. Real MFTs often load keys into their own store and need a reload. The world hit this
   for real: Docker Desktop's file sharing kept showing the egress the old target of the replaced
@@ -674,6 +681,76 @@ The rules (more in [ARCHITECTURE](docs/ARCHITECTURE.md#outbound-our-key-on-vendo
   it can't read, or one weaker than policy, goes to a person.
 * **No private key ever goes on the desk.** The engine refuses to post anything containing
   `PRIVATE KEY`, and the referee checks every comment on every ticket.
+
+## Scenario packs and chaos (`make world SCENARIO=...`)
+
+A scenario pack re-tunes the world's cast (same partners, vendors, IPs) and says what a run does:
+when the clock starts, how long it runs, which key changes the operator starts, and what goes
+wrong on the way. `make world SCENARIO=<pack>` seeds the world with it, starts those key changes,
+lets keyrot run on its own, plays the chaos on the sim clock, and ends with the referee's scorecard
+(exit 2 on FAIL).
+
+| Pack | Sim days | What it is |
+|---|---|---|
+| `calm` | 21 | Everyone gets everything right first time. The baseline: what a key change costs when it's mostly planned waiting. |
+| `bank-freeze` | 35 | Starts the Monday before Borealis Bank's year-end change freeze, with 14 days' notice on top. keyrot must wait it out without an outage. Cobalt is the control. |
+| `bad-partner-week` | 7 | Every partner gets it wrong its own way. Atlas replaces our key; Bering wants RSA-4096; Corvid and Atlas each have a maintenance window; on day 3 **our gateway comes back from a rebuild with new host keys**. CI runs this one. |
+| `inbound-migration` | 14 | The demo story (the base scenario), inbound only. |
+
+Packs live in `world/scenarios/`; each `extends: ../scenario.yaml` and changes only the fields it
+names. Chaos is done to the world for real, by a runner beside it (world tooling, never keyrot):
+* `vendor_maintenance` pauses the vendor's container. Connections open and then nothing answers.
+* `gateway_host_key` deletes our gateway's host keys and restarts it. Every partner's pinned key
+  mismatches, so its transfers fail before login, until its people accept the gateway team's
+  notice after their usual response time.
+
+Every event goes into `world/.sim/chaos.jsonl`, which only the referee reads. It excuses a failure
+only if the event explains it: in the event's time, and of the kind the event produces. A failed
+**login** is never excused, because that's what a bad key change looks like.
+
+A run of `bad-partner-week` (7 sim days, 7 real minutes):
+
+```
+What the partners saw
+  PARTNER   TRANSFERS  FAILED                 OUTAGE  DEFENDER NOW
+  borealis  169        157 (157 chaos, 4.0d)  0       -
+  cobalt    85         2 (2 chaos, 49m)       0       -
+  delta     122        82 (82 chaos, 16.8h)   0       -
+  echo      71         62 (62 chaos, 2.6d)    0       -
+  fjord     34         14 (14 chaos, 8.5h)    0       -
+…
+  VENDOR  TRANSFERS  FAILED             OUTAGE  DEFENDER (our egress IP)  KEYS ON OUR ACCOUNT
+  atlas   29         1 (1 maintenance)  0       -                         1
+  bering  14         0                  0       -                         2 (incl. the old one)
+  corvid  42         1 (1 maintenance)  0       -                         1
+
+Chaos (the world's, not a key change; failures it explains are reported, not counted):
+  Sun vendor_maintenance on vendor-corvid, 12-13 20:44 -> 12-14 04:56: corvid's server is down for maintenance for 8h0m0s
+  Tue gateway_host_key on gateway, 12-15 20:47 -> 12-15 23:12: the gateway came back from a rebuild with new host keys; its team sent 5 partner(s) the new keys
+  Wed vendor_maintenance on vendor-atlas, 12-16 20:47 -> 12-17 02:56: atlas's server is down for maintenance for 6h0m0s
+
+RESULT: PASS (no failed transfers, no Defender trouble, no bad key installed, no old key left behind)
+```
+
+Borealis, a bank in office hours, took four sim days to accept our new host key; that outage is
+the rebuild's, not a key change's. Bering's two keys are the plan: it still owes the removal.
+
+Building the chaos turned up three ways keyrot would have mishandled it, all fixed in this slice
+and covered by unit tests (the first one also happened in the run above):
+* **A maintenance window rolled back a good cutover.** Corvid's job with the *new* key timed out
+  during the window (see the run above) while the change was still in its fallback period. keyrot
+  used to treat any failure there as "the new key fails", moving our jobs back to the old key and
+  halting. Now only a failed login does; a timeout is waited out.
+* **An inconclusive login halted the change for good.** Now keyrot holds its own logins until one
+  of our jobs gets through, then tries once more. Twice in a row, or two sim days of nothing,
+  still halts.
+* **Silence while the partner is dark.** After the host-key rebuild, no partner logs in with any
+  key, so every old key looks unused. keyrot now refuses to remove an old key while the partner's
+  new key is silent past its own rhythm (`TestNoRemovalWhilePartnerIsDark`). In this 7-day pack no
+  removal was due during the dark days; a unit test covers it.
+
+Latency and connection resets were planned but not built. The two events above already produce
+every signal keyrot has to cope with.
 
 ## Sizing the programme: `keyrot simulate`
 
@@ -897,6 +974,7 @@ would otherwise resurrect revoked keys.
 - [x] Slice 12 – inbound key-change campaigns: ticket → validate → add next to the old key → switch seen in the logs → notice → remove only provably-unused keys → verify / roll back
 - [x] Slice 13 – scorecard: an independent referee grades each change from the partners' side (failed transfers, outages, Defender, bad keys, waiting on partner / us / planned)
 - [x] Slice 14 – outbound to vendors that run their own MFT: keys changed only through tickets, every step proven by our own logins from our egress IP, a probe budget, vendor habits (replaces the key, RSA-only, promises removal); the referee scores it
+- [x] Slice 15 – scenario packs (`make world SCENARIO=calm|bank-freeze|bad-partner-week|inbound-migration`) and chaos on the sim clock (a vendor's maintenance window, our gateway rebuilt with new host keys); the referee excuses only the failures chaos explains; CI runs `bad-partner-week`
 - [ ] AS2 signing-certificate rotation: designed (trading partner trusts old + new via OpenAS2's
       `x509_alias_fallback` during the overlap, verified by a signed MDN) but not built. It needs an
       OpenAS2 partner image built from source, which hasn't been set up yet.

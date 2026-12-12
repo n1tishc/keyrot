@@ -329,6 +329,14 @@ AWAITING_KEY ──valid key──▶ AWAITING_SWITCH ──new key in the log�
   a week apart, the key needs 21 days of silence. A key the logs show in use after the notice
   period produces `old_key_still_in_use` with the IP and time. keyrot re-tells the partner only if
   it claims a fix and the key shows up again.
+* **No removal while the partner is dark.** Silence is evidence only while the partner is
+  otherwise logging in. If its *new* key has been silent for more than three of its own longest
+  gaps (at least a day), something is stopping everything it sends (a network outage, our gateway's
+  changed host key, its servers down), and every key is silent for that reason. A server still on
+  the old key would fail the day the partner came back, so keyrot holds the removal until the
+  partner logs in again. (Found by thinking through Slice 15's gateway host-key chaos; the case is
+  `TestNoRemovalWhilePartnerIsDark`.) An outage that has *ended* is covered by the 3× rhythm rule,
+  not by this one: one missed run of the forgotten server still leaves two inside the window.
 * **No removal while the partner is failing.** A Defender score on the partner's allow-listed
   IPs blocks removal. After removal, any score means rollback: the old keys are re-added from the
   snapshot, with their original registry records, and a person takes over. keyrot never lifts a
@@ -369,7 +377,44 @@ use during a run. The two are computed independently on purpose.
 
 The Defender column is a snapshot: the API shows current entries only, and an expired ban leaves
 nothing. Failed transfers are the lasting record. The command exits 2 on FAIL, which is what
-`TestCampaignCobalt` asserts on and what scenario runs (Slice 15) will assert on.
+`TestCampaignCobalt` and `make world SCENARIO=...` assert on.
+
+**Chaos is excused narrowly** (`cmd/keyrot-world/chaosscore.go`). The chaos runner writes every
+event it plays to `.sim/chaos.jsonl` (kind, target, from, to); keyrot never reads it. A failure is
+the event's, reported but not counted, only if both hold:
+* its time is in the event's reach: inside the recorded span, give or take 15 real seconds of sim
+  time (the runner's tick, and a transfer that started just before and timed out after). For a
+  gateway host-key change, also any later failure whose error is `knownhosts: key mismatch`,
+  however long the partner takes to accept the new key;
+* its error is the kind the event produces: never a failed login (`unable to authenticate`,
+  `AUTH_FAILED`), which is what a bad key change produces. A key removed too early still fails at
+  authentication during a maintenance window, and still counts.
+
+Outage minutes are computed from the failures that count; the excused ones get their own column.
+
+## Scenario packs and chaos (`world/scenarios/`, `cmd/keyrot-world/chaos.go`)
+
+A pack `extends` the base `world/scenario.yaml` and changes only what it names: top-level fields
+replace, a partner or vendor entry is merged field by field onto the base's entry with the same
+account or name, and a pack can't add to the cast (the containers are fixed in
+`docker-compose.yml`). `world.sh seed` resolves the pack into `.sim/scenario.yaml`, which every
+container and the referee read, so they can't disagree about the world. A pack also says what a
+run does: `sim_start`, `run_days`, which key changes the operator starts, and its `chaos` list.
+
+Chaos is done to the world for real, on the sim clock, by a host-side runner (world tooling, like
+`world.sh`; never keyrot):
+* `vendor_maintenance`: `docker compose pause vendor-<v>`, then `unpause`. Connections open and
+  then nothing answers, so our jobs time out and keyrot's logins are inconclusive. Pausing keeps
+  the vendor's in-memory Defender state; stopping would wipe the evidence of a ban.
+* `gateway_host_key`: our gateway is "rebuilt" with new host keys (delete them, restart; SFTPGo
+  makes new ones). Every partner's pinned key now mismatches, so they fail before they log in,
+  and nothing reaches the Defender. The gateway team's notice (the new host keys) lands in each
+  partner's directory; each partner's people accept it after their usual response time, in
+  office hours. The restart also loses the gateway's in-memory Defender state, which the chaos log
+  says.
+
+Latency and connection resets were in the plan and are not built: the two events above already
+produce every signal keyrot must cope with (timeouts, cut handshakes, partners going dark).
 
 ## Outbound: our key on vendors' own servers (`backend: vendor`, `internal/campaign/outbound.go`)
 
@@ -401,13 +446,25 @@ AWAITING_ADD ──key_added──▶ VERIFYING_NEW ──new key moves a file, 
   made in SQLite (`outbound_probes`, per vendor, across key changes), adds our jobs' failures from
   the transfer log, and won't probe when the window (`failure_window_days`) already holds
   `failure_budget` failures. It waits for them to age out instead.
-* **Stop at the first sign of a block.** A login that fails other than by authentication (a cut
-  handshake: that is what a banned IP looks like) halts the change. keyrot never retries; a
-  person deals with the vendor and runs `keyrot campaign resume`.
+* **An inconclusive login: wait for our own jobs.** A login that ends other than by an answer (a
+  cut handshake, a timeout) is what a banned IP looks like, and also what a vendor's maintenance
+  window looks like. keyrot's own login can't tell them apart (it reaches the vendor through the
+  egress forwarder, which accepts the connection whatever is behind it). So keyrot makes no more
+  logins until one of our scheduled jobs gets through after it, which proves the path is open and
+  the IP not blocked. Then it tries once more. A second inconclusive login in a row, or nothing
+  getting through for `UnsureMax` (two sim days), halts the change, and a person deals with the
+  vendor and runs `keyrot campaign resume`. Before Slice 15 the first inconclusive login halted;
+  the `vendor_maintenance` chaos would have halted every change it touched.
+* **Only failed logins spend the budget.** Our jobs' failures count only if they failed *at
+  authentication*: that is what the vendor's Defender scores. A job that timed out during
+  maintenance never reached it.
 * **Cutover is a pointer move**, the same atomic symlink swap as `keyrot rotate`, and the fallback
   stays: the old key is asked to be removed only after a production transfer used the new one and
-  `verify_hours` have passed. If a job fails with the new key and the old one still works, the
-  pointer goes back.
+  `verify_hours` have passed. If a job fails *at authentication* with the new key and the old one
+  still works, the pointer goes back. A job that timed out or found the server down is waited out:
+  moving back to the old key would not help it, and before Slice 15 a maintenance window right
+  after the cutover rolled the key back and halted (or, with the old key already gone, halted with
+  a false "DOWN").
 * **Emergency path without a probe.** If our jobs fail authentication with the old key after we
   sent the new one, the vendor has replaced it. Moving the pointer can't make that worse, so keyrot
   does it without spending a login, and the next job proves the new key.

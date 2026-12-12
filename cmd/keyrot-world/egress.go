@@ -62,35 +62,44 @@ func runEgress(ctx context.Context, cfg egressConfig) error {
 		}()
 	}
 	logf("forwarding %d vendor(s); scheduled transfers start now", len(sc.Vendors))
-	next := map[string]time.Time{}
-	for {
-		now := clock.Now()
-		for _, v := range sc.Vendors {
-			if now.Before(next[v.Name]) {
-				continue
-			}
-			t := egressTransfer(ctx, cfg, v, now)
-			if err := outlog.Append(cfg.logPath, t); err != nil {
-				logf("transfer log: %v", err)
-			}
-			if t.OK {
-				next[v.Name] = now.Add(time.Duration(v.JobEvery))
-			} else {
-				wait := time.Duration(v.JobRetry)
-				if wait <= 0 {
-					wait = time.Duration(v.JobEvery)
+	// One schedule per vendor, as an MFT runs them: a vendor that hangs (down for maintenance)
+	// must not hold up our transfers to the others.
+	var logMu sync.Mutex
+	for _, v := range sc.Vendors {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var next time.Time
+			for {
+				if now := clock.Now(); !now.Before(next) {
+					t := egressTransfer(ctx, cfg, v, now)
+					logMu.Lock()
+					err := outlog.Append(cfg.logPath, t)
+					logMu.Unlock()
+					if err != nil {
+						logf("transfer log: %v", err)
+					}
+					if t.OK {
+						next = now.Add(time.Duration(v.JobEvery))
+					} else {
+						wait := time.Duration(v.JobRetry)
+						if wait <= 0 {
+							wait = time.Duration(v.JobEvery)
+						}
+						next = now.Add(wait)
+						logf("%s: transfer FAILED with %s (%s): %s; retry in %s", v.Name, t.KeyFile, t.ErrorKind, t.Error, wait)
+					}
 				}
-				next[v.Name] = now.Add(wait)
-				logf("%s: transfer FAILED with %s (%s): %s; retry in %s", v.Name, t.KeyFile, t.ErrorKind, t.Error, wait)
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(cfg.tick):
+				}
 			}
-		}
-		select {
-		case <-ctx.Done():
-			wg.Wait()
-			return nil
-		case <-time.After(cfg.tick):
-		}
+		}()
 	}
+	wg.Wait()
+	return nil
 }
 
 func vendorAddr(v Vendor) string { return fmt.Sprintf("vendor-%s:2022", v.Name) }

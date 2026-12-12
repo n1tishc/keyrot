@@ -1,0 +1,27 @@
+# Scenario pack: bad-partner-week. Seven sim days in which everything that can go wrong does,
+# and most of it is nobody's key change:
+#   - every partner gets its key change wrong its own way (weak key, mangled key, silence, a
+#     forgotten server, a very late switch);
+#   - Atlas replaces our key instead of adding it; Bering wants RSA-4096;
+#   - Corvid's server goes down for maintenance on day 1, Atlas's on day 4;
+#   - on day 3 OUR gateway comes back from a rebuild with new host keys: every partner's
+#     transfers fail until its people accept the new key.
+# The referee blames the failures chaos explains on chaos (see world/.sim/chaos.jsonl) and
+# everything else on the key changes. PASS: no failure, no Defender trouble, no bad key caused
+# by a key change. CI runs this pack (make world SCENARIO=bad-partner-week).
+#
+#   make world SCENARIO=bad-partner-week      (7 sim days, about 7 real minutes)
+extends: ../scenario.yaml
+run_days: 7
+campaigns:
+  inbound: [due, cobalt, echo]
+  outbound: [atlas, bering, corvid]
+
+partners:
+  - account: cobalt
+    behaviors: {sends_weak_key: 1.0}   # even the control group sends RSA-2048 first
+
+chaos:
+  - {kind: vendor_maintenance, vendor: corvid, at: 1d, for: 8h}
+  - {kind: gateway_host_key, at: 3d}
+  - {kind: vendor_maintenance, vendor: atlas, at: 4d, for: 6h}
