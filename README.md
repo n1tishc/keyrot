@@ -379,7 +379,8 @@ brute-force **Defender** that bans IPs. Around it:
   time zone, observe change freezes, and get things wrong. Borealis Bank sends RSA-2048 first ("our
   standard") and phones to confirm. Delta pastes its key into an email that wraps it, retries hard,
   and has a forgotten batch server on the 2022 key. Echo's ticket sits unread until someone escalates.
-  Fjord installs fast and switches very late. Choices are seeded, so every run is the same.
+  Fjord installs fast and switches very late. The partners' choices are seeded. Exact timelines
+  still vary with real-time scheduling, so tests assert outcomes, not timestamps.
 * **A ticket desk** (`http://127.0.0.1:8500`): the channel for key changes. Each comment has a
   structured action (`request_new_key`, `public_key`, `key_installed`, `switched`, ...), so both
   sides can be automated.

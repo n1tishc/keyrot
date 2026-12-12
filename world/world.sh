@@ -83,6 +83,12 @@ seed() {
   chmod 644 "$PARTNERS_DIR/known_hosts"
   mkdir -p "$SIM_DIR" && chmod 755 "$SIM_DIR"
   rm -f "$SIM_DIR/desk.json"
+  # A new run forgets the old one on OUR side too: old log lines would map to sim times weeks
+  # before the new start (fake telemetry coverage), and keyrot's state would refer to tickets and
+  # keys of a world that no longer exists. Truncate (not delete) the log: SFTPGo keeps appending
+  # to the same file, and its 0666 mode stays.
+  : >"$STATE_DIR/gateway-logs/sftpgo.log"
+  rm -rf "$STATE_DIR/keyrot"
   "$WORLD_BIN" clock --scenario "$WORLD_DIR/scenario.yaml" --out "$SIM_DIR/clock.json" ${SIM_START:+--sim-start "$SIM_START"}
   "$WORLD_BIN" seed --api "$API_URL" --state "$STATE_DIR" --partners "$PARTNERS_DIR" \
     --scenario "$WORLD_DIR/scenario.yaml" --clock "$SIM_DIR/clock.json"

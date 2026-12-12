@@ -33,6 +33,7 @@ import (
 
 	"github.com/n1tishc/keyrot/internal/desk"
 	"github.com/n1tishc/keyrot/internal/sftpgo"
+	"github.com/n1tishc/keyrot/internal/simclock"
 )
 
 var (
@@ -182,7 +183,7 @@ func TestAddThenRemovePartnerKey(t *testing.T) {
 	if err := partnerLogin(t, "worldtest", signer); err == nil {
 		t.Fatal("the new key logged in before it was added")
 	}
-	if err := c.AddKey(ctx, "worldtest", line, sftpgo.KeyRecord{Added: time.Now().UTC(), Ref: "TEST"}); err != nil {
+	if err := c.AddKey(ctx, "worldtest", line, sftpgo.KeyRecord{Added: simNow(t), Ref: "TEST"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := partnerLogin(t, "worldtest", signer); err != nil {
@@ -208,6 +209,16 @@ func TestAddThenRemovePartnerKey(t *testing.T) {
 	if err := partnerLogin(t, "worldtest", first); err != nil {
 		t.Fatalf("the remaining key stopped working: %v", err)
 	}
+}
+
+// simNow is the world's sim time: every date written to the gateway is on the sim clock.
+func simNow(t *testing.T) time.Time {
+	t.Helper()
+	c, err := simclock.Load(filepath.Join(worldDir, ".sim", "clock.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c.Now()
 }
 
 func waitFor(t *testing.T, limit time.Duration, what string, cond func() bool) {
@@ -292,7 +303,7 @@ func TestCobaltKeyChangeByTicket(t *testing.T) {
 		t.Fatalf("cobalt sent %q (%v)", keyLine, err)
 	}
 	newFP := ssh.FingerprintSHA256(pub)
-	if err := gw.AddKey(ctx, "cobalt", keyLine, sftpgo.KeyRecord{Added: time.Now().UTC(), Ref: tk.ID}); err != nil {
+	if err := gw.AddKey(ctx, "cobalt", keyLine, sftpgo.KeyRecord{Added: simNow(t), Ref: tk.ID}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := edt.Comment(ctx, tk.ID, desk.NewComment{Action: desk.ActionKeyInstalled, Body: "Your new key is active next to the old one. Please switch."}); err != nil {
