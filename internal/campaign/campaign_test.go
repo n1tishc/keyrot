@@ -458,3 +458,56 @@ func TestNoFalseAlarmWhileWaitingOutTheQuietWindow(t *testing.T) {
 		t.Fatalf("state %s (%s)", s.r.State, s.r.Note)
 	}
 }
+
+func TestWaitingOn(t *testing.T) {
+	t0 := time.Date(2027, 1, 4, 9, 0, 0, 0, time.UTC)
+	h := func(n int) time.Time { return t0.Add(time.Duration(n) * time.Hour) }
+	for _, c := range []struct {
+		name  string
+		r     Rotation
+		who   string
+		since time.Time
+	}{
+		{"waiting for a key", Rotation{State: AwaitingKey, WaitingSince: h(1)}, OnPartner, h(1)},
+		{"partner asked a question", Rotation{State: AwaitingKey, WaitingSince: h(1), PartnerSpoke: h(5), Note: needsHuman + ": ..."}, OnUs, h(5)},
+		{"waiting for the switch", Rotation{State: AwaitingSwitch, WaitingSince: h(8)}, OnPartner, h(8)},
+		{"notice and quiet window", Rotation{State: RemovalScheduled, Since: h(10), WaitingSince: h(10)}, OnPlan, h(10)},
+		{"told a server still uses the old key", Rotation{State: RemovalScheduled, Since: h(10), InUseNoticed: h(20), PartnerSpoke: h(12)}, OnPartner, h(20)},
+		{"partner says it fixed it", Rotation{State: RemovalScheduled, Since: h(10), InUseNoticed: h(20), PartnerSpoke: h(22)}, OnPlan, h(22)},
+		{"watching after removal", Rotation{State: Verifying, Since: h(30)}, OnPlan, h(30)},
+		{"rolled back: a person takes over", Rotation{State: RolledBack, Since: h(31)}, OnUs, h(31)},
+		{"done", Rotation{State: Done, Since: h(40)}, "", time.Time{}},
+	} {
+		who, since := c.r.WaitingOn()
+		if who != c.who || !since.Equal(c.since) {
+			t.Errorf("%s: %q since %v, want %q since %v", c.name, who, since, c.who, c.since)
+		}
+	}
+}
+
+// Fjord in a live run: it said "switched" on day 6.9 of AwaitingSwitch, before its key showed up
+// in the log, and keyrot escalated "silent 7 days" a quarter of an hour later. A partner that just
+// spoke is not silent.
+func TestNoEscalationRightAfterThePartnerSpoke(t *testing.T) {
+	s := newSim(t, "fjord", edKey(t, "fjord-prod"))
+	s.now = s.now.Add(time.Hour)
+	s.partner(desk.ActionPublicKey, "", edKey(t, "fjord-2026"))
+	s.step()
+	if s.r.State != AwaitingSwitch {
+		t.Fatalf("state %s", s.r.State)
+	}
+	s.run(7*day-2*time.Hour, time.Hour, nil) // reminded on day 3, nothing else yet
+	if countActions(s.ticket, desk.ActionReminder) != 1 || countActions(s.ticket, desk.ActionEscalation) != 0 {
+		t.Fatalf("chasing before day 7: %d reminder(s), %d escalation(s)", countActions(s.ticket, desk.ActionReminder), countActions(s.ticket, desk.ActionEscalation))
+	}
+	s.partner(desk.ActionSwitched, "Done: we now log in with the new key.", "")
+	s.run(2*day, time.Hour, nil) // past day 7 since the install; the key is still not in the log
+	if n := countActions(s.ticket, desk.ActionEscalation); n != 0 {
+		t.Fatalf("escalated a partner that said 'switched' %v ago", s.now.Sub(s.ticket.Comments[len(s.ticket.Comments)-1].At))
+	}
+	// Still no login with the new key 3 days after "switched": remind again, from that comment.
+	s.run(day+time.Hour, time.Hour, nil)
+	if countActions(s.ticket, desk.ActionReminder) != 2 || s.last().Action != desk.ActionReminder {
+		t.Fatalf("no second reminder 3 days after 'switched': last %+v", s.last())
+	}
+}

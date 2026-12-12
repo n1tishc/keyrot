@@ -316,7 +316,11 @@ AWAITING_KEY ──valid key──▶ AWAITING_SWITCH ──new key in the log�
 
   Otherwise it is `IN_USE` or `UNKNOWN`, and neither ever removes a key. Coverage restarts when the
   log is truncated or replaced (detected by size, plus a hash of the first line, so a replaced
-  file that has already grown past the old offset is still caught). Lines from before the world's
+  file that has already grown past the old offset is still caught). A log emptied under a writer
+  that doesn't use O_APPEND (`logrotate copytruncate`) restarts with a hole of NUL bytes as long as
+  the old content. The reader skips NUL runs, and the first-line hash is taken after the hole, so
+  this is caught as a reset too. A line longer than 1 MiB is dropped instead of failing the whole
+  read. Lines from before the world's
   clock started are ignored. Usage is per account: `fjord` and `fjord_test` share a key, so a login
   to one says nothing about the other.
 * **The weekly batch server** (Delta's forgotten box) is the case this was built around. Seen once,
@@ -332,10 +336,40 @@ AWAITING_KEY ──valid key──▶ AWAITING_SWITCH ──new key in the log�
 * **No auto-answers, no deadline revokes.** A partner's question ("is this request genuine?")
   waits for a person (`keyrot campaign reply`); a bot vouching for itself proves nothing. A partner
   that stays silent ends up `STUCK`; it never has a key it still uses removed on a deadline.
+  "Silent" means no comment from the partner: any comment restarts the clock, even one keyrot
+  can't act on yet (a "switched" before the new key shows up in the log).
 * **One world, one runner.** Rotations are stamped with the sim clock's epochs, and keyrot refuses
   to resume them in a reset world. A ticket is acted on only if its account and `ref` match the
   rotation, because desk ticket numbers restart after a reset. A lease row allows one reconciler at
   a time.
+
+## The referee (`keyrot-world score`)
+
+The scorecard lives in `cmd/keyrot-world`, on the world's side of the trust boundary, because it
+reads what keyrot must not: the partners' own transfer logs and key files. Its sources are those,
+the ticket desk's store, and the gateway's admin API through the admins' own login (not the EDT API
+key). It does not import `internal/campaign` or open keyrot's database. A referee that graded
+keyrot from keyrot's records would only repeat keyrot's opinion of itself.
+
+What only the referee can check:
+* **Did a transfer fail?** The gateway logs only successful logins. keyrot sees failures only
+  indirectly, through the Defender score.
+* **Did a bad key get in?** The referee judges each key the partner sent by itself, then looks for
+  its fingerprint on the gateway.
+* **Was the old key really unused?** The partner's log shows the old key's last real use, so the
+  margin between that and its removal is measured, not inferred from the gateway's log.
+
+It also checks how EDT behaved on the ticket: a reminder or escalation within a day of the
+partner's own comment is a problem, because it tells the partner, or its manager, something false.
+
+Waiting time is split three ways by the last comment that asks something of a side: partner, us,
+or planned (notice, quiet window, watch). That way the quiet window isn't charged to either side.
+keyrot's `campaign status` derives the same split from its own state (`Rotation.WaitingOn`), for
+use during a run. The two are computed independently on purpose.
+
+The Defender column is a snapshot: the API shows current entries only, and an expired ban leaves
+nothing. Failed transfers are the lasting record. The command exits 2 on FAIL, which is what
+`TestCampaignCobalt` asserts on and what scenario runs (Slice 15) will assert on.
 
 ## Threat model (brief)
 

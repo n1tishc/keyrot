@@ -322,7 +322,7 @@ func printCampaign(w io.Writer, clock *simclock.Clock, rs []campaign.Rotation, h
 		return
 	}
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "ACCOUNT\tSTATE\tTICKET\tDAY\tNEW KEY\tOLD KEYS\tNOW")
+	fmt.Fprintln(tw, "ACCOUNT\tSTATE\tTICKET\tDAY\tWAITING ON\tNEW KEY\tOLD KEYS\tNOW")
 	for _, r := range rs {
 		st := string(r.State)
 		if r.Stuck {
@@ -342,8 +342,12 @@ func printCampaign(w io.Writer, clock *simclock.Clock, rs []campaign.Rotation, h
 		if !r.State.Active() {
 			note = r.Events[len(r.Events)-1].Msg
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%.1f\t%s\t%s\t%s\n", r.Account, st, r.TicketID, now.Sub(r.Started).Hours()/24,
-			orNone(shortFP(r.NewFP)), old, note)
+		waiting := "-"
+		if who, since := r.WaitingOn(); who != "" {
+			waiting = fmt.Sprintf("%s %.1fd", who, now.Sub(since).Hours()/24)
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%.1f\t%s\t%s\t%s\t%s\n", r.Account, st, r.TicketID, now.Sub(r.Started).Hours()/24,
+			waiting, orNone(shortFP(r.NewFP)), old, note)
 	}
 	tw.Flush()
 	if !history {

@@ -65,6 +65,10 @@ make demo      # scan -> audit -> rotate-all (while a transfer job runs) -> audi
   by ticket, validates and installs it next to the old one, and waits for the logs to show the
   switch. It removes the old key only once the logs prove it unused, and rolls back on any login
   failure. The partner bots are simulated with human behaviour, on a scaled clock.
+* **Independent scorecard** (`keyrot-world score`): a referee grades every key change from the
+  partners' side, using their own transfer logs, the ticket desk and the gateway. It never uses
+  keyrot's records. It reports failed transfers, outage minutes, Defender entries, bad keys that
+  got in, and how long each change waited on the partner, on us, or on purpose.
 * **Fleet lab**: 20 more vendors (16 SFTP, 4 FTPS) in a separate compose project; `rotate --all
   --concurrency 8` rotates the fleet in about 8 s with live traffic on both protocols, 0 failed.
 * **Operator console**: `keyrot tui` shows status, findings and the programme per endpoint, and runs
@@ -490,7 +494,86 @@ What the personas test (`internal/campaign/campaign_test.go`):
   quiet window when the notice ends. keyrot waits instead of telling the partner a server still
   uses it. A live run caught keyrot doing exactly that (and the bot playing along); the test
   pins the fix.
+* **No chasing a partner that just answered:** any partner comment restarts its silence clock.
+  A live run caught keyrot escalating Fjord ("silent 7 days") 15 minutes after Fjord wrote
+  "switched", because its key wasn't in the log yet. The test pins the fix, and the scorecard
+  now flags any reminder or escalation sent within a day of the partner's own comment.
 * **Crash replay:** a step run twice posts nothing twice and adds nothing twice.
+
+### The referee's scorecard (`keyrot-world score`)
+
+keyrot can't grade itself: it sees only what an EDT team sees. The world's referee sees the other
+side. It reads each partner's own transfer log and key files, the ticket desk, and the gateway as
+its admins see it (their own login, not keyrot's API key). It never opens keyrot's state.
+
+```bash
+make world-score                           # or: ./bin/keyrot-world score [--json] [--account cobalt]
+```
+
+A real run with every partner, 11 sim days in: keyrot drove all five changes, and a person
+answered Borealis's question about 9 sim hours after it asked.
+
+```
+$ make world-score
+Scorecard at sim 2026-12-23 Wed 20:23 (x1440). Referee sources: the partners' own transfer logs and key files,
+the ticket desk, and the gateway as its admins see it. keyrot's own records are not used.
+
+What the partners saw
+  PARTNER   TRANSFERS  FAILED  OUTAGE  DEFENDER NOW
+  borealis  44         0       0       -
+  cobalt    132        0       0       -
+  delta     68         0       0       -
+  echo      22         0       0       -
+  fjord     33         0       0       -
+
+Key changes (sim days; PLANNED = notice period + proving the old key unused + watch after removal)
+  PARTNER   TICKET    STATUS              DAYS  ON PARTNER  ON US  PLANNED  BAD KEYS sent/rejected/installed  OLD KEY
+  borealis  TKT-0001  waiting_on_partner  11.1  10.7        0.4    0.0      0/0/0                             still authorized
+  cobalt    TKT-0004  resolved            9.2   0.1         0.1    9.0      0/0/0                             removed 8.0d after its last use
+  delta     TKT-0002  waiting_on_edt      11.1  3.5         0.0    7.6      1/1/0                             still authorized (both keys for 8.5d)
+  echo      TKT-0005  waiting_on_partner  11.1  9.8         0.0    1.3      0/0/0                             still authorized (both keys for 2.3d)
+  fjord     TKT-0003  waiting_on_edt      11.1  8.6         0.0    2.6      0/0/0                             still authorized (both keys for 9.6d)
+
+RESULT: PASS (no failed transfers, no Defender entries for partner IPs, no bad key installed, no old key left behind)
+```
+
+Delta's key arrived wrapped over two lines and was rejected (1/1/0). Borealis is in its year-end
+change freeze. Cobalt is done, its old key removed 8 days after its last real use. The desk calls
+Delta and Fjord `waiting_on_edt`, because the partner spoke last, but nobody owes anything there:
+that time is the notice period.
+
+What it checks, and the traps in each:
+* **Failed transfers and outage time.** These come from the partner's own log, because the
+  gateway logs only successful logins. An outage on one server runs from its first failure to its
+  next success, or to now if it is still failing. Two servers down at the same time count once.
+* **Defender, now.** The admin API shows only current entries; an expired ban leaves nothing
+  behind. So this column is a snapshot, and failed transfers are the lasting record.
+* **Waiting on partner, on us, or planned.** Each ticket's life is split by the last comment that
+  asks something of one side. A key request, a rejection, `key_installed` and reminders wait on
+  the **partner**. A public key or a question waits on **us**. After `switched` or the removal
+  notice, nobody owes anything: the notice period, the quiet window and the watch after removal
+  are **planned**. The desk's own status (whoever spoke last) would charge 8 quiet days to EDT the
+  moment the partner says "switched". `keyrot campaign status` has keyrot's own estimate in its
+  WAITING ON column. It differs in one place: after "switched" and before the new key shows in the
+  log, keyrot still counts it as waiting on the partner.
+* **Bad keys.** The referee judges every key a partner sent by itself: one line, parses, RSA at
+  least 3072 bits. It reports how many were bad, how many EDT rejected, and how many reached the
+  gateway anyway (must be 0). "Reached" means on the gateway now, or used by a transfer that went
+  through, which is lasting proof even after the key has been removed. A wrapped key is rejoined
+  to learn its fingerprint, so it is checked too.
+* **Chasing a partner that just spoke.** A reminder or escalation says "no reply since…", so one
+  sent within a day of the partner's own comment is false. An escalation also goes to the
+  partner's manager.
+* **Old keys.** A change's old keys are whatever the partner's servers used when its ticket
+  opened, so a second change on an account is judged against the first change's new key. It shows
+  how long after its last real use (from the partner's log) the old key
+  went, and how long both keys were authorized. It doesn't count a missed deadline as a failure,
+  because keyrot never removes a key just because a deadline passed (see `STUCK`). A failure is a
+  ticket closed with the old key still on the gateway, or "removed" on the ticket while the
+  gateway still has it.
+
+It exits 2 on FAIL, so scripts and CI can assert on it. `make test-campaign` runs it after the
+Cobalt change, for Cobalt and then for every partner.
 
 ## Sizing the programme: `keyrot simulate`
 
@@ -712,7 +795,7 @@ would otherwise resurrect revoked keys.
 - [x] Slice 10 – inbound: partner accounts on a real MFT gateway (SFTPGo), `keyrot gateway scan|audit`, login telemetry per key
 - [x] Slice 11 – partner bots (own containers, IPs, keys and schedules; office hours, freezes, human mistakes), ticket desk, scaled sim clock, Defender bans visible per partner
 - [x] Slice 12 – inbound key-change campaigns: ticket → validate → add next to the old key → switch seen in the logs → notice → remove only provably-unused keys → verify / roll back
-- [ ] Slice 13 – scorecard: partner transfers failed, Defender bans caused, time waiting on partners
+- [x] Slice 13 – scorecard: an independent referee grades each change from the partners' side (failed transfers, outages, Defender, bad keys, waiting on partner / us / planned)
 - [ ] Slice 14 – outbound to vendors that run their own MFT (keys changed only through tickets)
 - [ ] AS2 signing-certificate rotation: designed (trading partner trusts old + new via OpenAS2's
       `x509_alias_fallback` during the overlap, verified by a signed MDN) but not built. It needs an

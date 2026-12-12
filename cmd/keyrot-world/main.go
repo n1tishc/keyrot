@@ -8,16 +8,20 @@
 //	keyrot-world desk    --listen ADDR --store FILE --clock FILE
 //	keyrot-world partner --account NAME --scenario FILE --dir DIR --gateway HOST:PORT
 //	                     --known-hosts FILE --desk URL --clock FILE
+//	keyrot-world score   [--json] [--account a,b]   the referee's scorecard (exit 2: FAIL)
 package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -68,6 +72,27 @@ func main() {
 		tick := fs.Duration("tick", 500*time.Millisecond, "real time between loop iterations")
 		_ = fs.Parse(os.Args[2:])
 		err = runPartner(ctx, *account, *scenario, *dir, *gateway, *kh, *deskURL, *clockFile, *tick)
+	case "score":
+		fs := flag.NewFlagSet("score", flag.ExitOnError)
+		cfg := refereeConfig{}
+		fs.StringVar(&cfg.scenario, "scenario", "world/scenario.yaml", "scenario file (partners, IPs, starting keys)")
+		fs.StringVar(&cfg.partners, "partners", "world/.partners", "the partners' directories")
+		fs.StringVar(&cfg.deskStore, "desk-store", "world/.sim/desk.json", "the ticket desk's store")
+		fs.StringVar(&cfg.clock, "clock", "world/.sim/clock.json", "sim clock file")
+		fs.StringVar(&cfg.api, "api", "http://127.0.0.1:8400", "gateway admin API base URL")
+		fs.StringVar(&cfg.stateDir, "state", "world/.state", "dir with the gateway admin password")
+		fs.IntVar(&cfg.minRSABits, "min-rsa-bits", 3072, "smallest RSA key a partner may send")
+		accounts := fs.String("account", "", "only these partners (comma-separated)")
+		asJSON := fs.Bool("json", false, "output JSON")
+		_ = fs.Parse(os.Args[2:])
+		if *accounts != "" {
+			cfg.accounts = strings.Split(*accounts, ",")
+		}
+		var pass bool
+		pass, err = runScore(cfg, *asJSON, os.Stdout)
+		if err == nil && !pass {
+			os.Exit(2)
+		}
 	default:
 		usage()
 	}
@@ -78,7 +103,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: keyrot-world clock|seed|desk|partner [flags]  (see -h of each)")
+	fmt.Fprintln(os.Stderr, "usage: keyrot-world clock|seed|desk|partner|score [flags]  (see -h of each)")
 	os.Exit(2)
 }
 
@@ -141,4 +166,19 @@ func runPartner(ctx context.Context, account, scenarioPath, dir, gateway, kh, de
 		return err
 	}
 	return b.run(ctx)
+}
+
+func runScore(cfg refereeConfig, asJSON bool, w io.Writer) (bool, error) {
+	f, err := gather(cfg)
+	if err != nil {
+		return false, err
+	}
+	sc := score(f)
+	if asJSON {
+		enc := json.NewEncoder(w)
+		enc.SetIndent("", "  ")
+		return sc.Pass, enc.Encode(sc)
+	}
+	printScore(w, sc, f.Scale)
+	return sc.Pass, nil
 }

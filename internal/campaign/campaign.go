@@ -112,6 +112,36 @@ type Rotation struct {
 	Events       []Event   `json:"events,omitempty"`
 }
 
+const needsHuman = "NEEDS_HUMAN"
+
+// Waiting-on parties (see Rotation.WaitingOn).
+const (
+	OnPartner = "partner" // the partner owes us something: a key, a switch, a forgotten server
+	OnUs      = "us"      // a person at EDT owes the partner an answer, or must take over
+	OnPlan    = "planned" // nobody: the notice period, proving the old keys unused, the watch after removal
+)
+
+// WaitingOn says whose move it is in a key change and since when; "" when it is finished.
+// Planned waiting is kept apart on purpose: billing the quiet window to either side would hide
+// who is actually slow.
+func (r Rotation) WaitingOn() (string, time.Time) {
+	switch {
+	case r.State == RolledBack:
+		return OnUs, r.Since
+	case !r.State.Active():
+		return "", time.Time{}
+	case strings.HasPrefix(r.Note, needsHuman):
+		return OnUs, r.PartnerSpoke
+	case r.State == AwaitingKey || r.State == AwaitingSwitch:
+		return OnPartner, r.WaitingSince
+	case r.State == RemovalScheduled && !r.InUseNoticed.IsZero() && !r.PartnerSpoke.After(r.InUseNoticed):
+		return OnPartner, r.InUseNoticed
+	case r.State == RemovalScheduled && !r.InUseNoticed.IsZero():
+		return OnPlan, r.PartnerSpoke // it says it fixed the forgotten server: proving that again
+	}
+	return OnPlan, r.Since
+}
+
 // NeedsHuman reports a question from the partner that nobody at EDT has answered yet. keyrot
 // never answers a partner's question itself: it is usually "is this request genuine?", and a
 // bot vouching for itself is no answer.
@@ -231,6 +261,9 @@ func (s *stepper) read() {
 			continue
 		}
 		s.r.PartnerSpoke = c.At
+		// Whatever it said, the partner is not silent: reminders and escalations count from here.
+		// (A live run caught keyrot escalating "silent 7 days" 15 minutes after a "switched".)
+		s.handover(c.At)
 		switch c.Action {
 		case desk.ActionPublicKey:
 			s.offered(c)
@@ -367,7 +400,7 @@ func (s *stepper) advance() {
 
 func (s *stepper) humanTurn() bool {
 	if NeedsHuman(s.v.Ticket) {
-		s.r.Note = "NEEDS_HUMAN: the partner asked a question (keyrot campaign reply)"
+		s.r.Note = needsHuman + ": the partner asked a question (keyrot campaign reply)"
 		return true
 	}
 	return false

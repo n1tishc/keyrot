@@ -77,10 +77,16 @@ world-campaign: build ## Demo: reseed, start key changes (every due partner + Co
 	./world/world.sh seed
 	./bin/keyrot -i world/inventory.yaml campaign start
 	./bin/keyrot -i world/inventory.yaml campaign start --account cobalt,echo
+	@echo "Score it at any time, from another terminal:  make world-score"
 	@echo "Borealis will ask whether the request is genuine. Answer it as a person, from another terminal:"
 	@echo "  ./bin/keyrot -i world/inventory.yaml campaign reply borealis \"Confirmed by phone with your support desk.\""
 	@echo "Watch: ./bin/keyrot -i world/inventory.yaml campaign status"
 	./bin/keyrot -i world/inventory.yaml campaign run --every 1s
+
+.PHONY: world-score
+world-score: ## The referee's scorecard: what the partners saw (exit 2 on FAIL); keyrot's records are not used
+	@go build -o bin/keyrot-world ./cmd/keyrot-world
+	./bin/keyrot-world score
 
 .PHONY: world-seed
 world-seed: ## Re-seed the gateway's partner accounts to their starting state (keeps partner keys)

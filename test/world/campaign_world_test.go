@@ -5,7 +5,9 @@ package world
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -66,20 +68,21 @@ func TestCampaignCobalt(t *testing.T) {
 	if lastOld := lastLoginWith(t, "cobalt", oldFP); removed.Sub(lastOld).Hours() < 8*24 {
 		t.Fatalf("old key removed %v after its last use", removed.Sub(lastOld))
 	}
-	// The partner never failed: not one transfer, no defender score on its IP.
-	for _, tr := range transfers(t, "cobalt") {
-		if !tr.OK {
-			t.Errorf("partner transfer failed during the campaign: %+v", tr)
-		}
+	// The referee's scorecard (the partners' own logs, the desk, the gateway as its admins see
+	// it): no partner failed a single transfer, no partner IP is in the Defender, no bad key got
+	// in, and the old key went well after its last use.
+	sc := referee(t, "--account", "cobalt")
+	if len(sc.Changes) != 1 || sc.Changes[0].Ticket != r.TicketID {
+		t.Fatalf("scorecard changes: %+v", sc.Changes)
 	}
-	hosts, err := gw.DefenderHosts(ctx)
-	if err != nil {
-		t.Fatal(err)
+	if c := sc.Changes[0]; c.MarginDays < 8 || c.OnUsDays > 1 {
+		t.Errorf("scorecard: old key removed %.1fd after its last use (want >= 8), waited on us %.1fd", c.MarginDays, c.OnUsDays)
 	}
-	for _, h := range hosts {
-		if h.IP == "172.30.0.22" {
-			t.Errorf("defender has the partner's IP: %+v", h)
-		}
+	if !sc.Pass {
+		t.Errorf("scorecard FAIL: %v", sc.Problems)
+	}
+	if all := referee(t); !all.Pass { // and nobody else broke meanwhile
+		t.Errorf("scorecard (all partners) FAIL: %v", all.Problems)
 	}
 	// The ticket tells the whole story, and is closed.
 	tk, err := desk.NewClient("http://127.0.0.1:8500", desk.UserEDT).Get(ctx, r.TicketID)
@@ -103,6 +106,34 @@ func TestCampaignCobalt(t *testing.T) {
 	if !tk.Closed() {
 		t.Error("ticket left open")
 	}
+}
+
+// scorecard mirrors the parts of keyrot-world's JSON scorecard the test checks.
+type scorecard struct {
+	Pass     bool     `json:"pass"`
+	Problems []string `json:"problems"`
+	Changes  []struct {
+		Ticket     string  `json:"ticket"`
+		MarginDays float64 `json:"removal_margin_days"`
+		OnUsDays   float64 `json:"waiting_on_us_days"`
+	} `json:"key_changes"`
+}
+
+// referee runs keyrot-world score (built by world.sh seed). Exit 2 means FAIL, still a scorecard.
+func referee(t *testing.T, args ...string) scorecard {
+	t.Helper()
+	cmd := exec.Command(filepath.Join(repoRoot, "bin", "keyrot-world"), append([]string{"score", "--json"}, args...)...)
+	cmd.Dir = repoRoot
+	out, err := cmd.Output()
+	var ee *exec.ExitError
+	if err != nil && !(errors.As(err, &ee) && ee.ExitCode() == 2) {
+		t.Fatalf("keyrot-world score: %v\n%s", err, out)
+	}
+	var sc scorecard
+	if err := json.Unmarshal(out, &sc); err != nil {
+		t.Fatalf("scorecard: %v\n%s", err, out)
+	}
+	return sc
 }
 
 func contains(xs []string, x string) bool {
@@ -135,4 +166,23 @@ func lastLoginWith(t *testing.T, account, fp string) time.Time {
 		t.Fatalf("%s never logged in with %s", account, fp)
 	}
 	return clock.ToSim(last)
+}
+
+// TestScorecardCalmWorld: right after a reseed nothing has changed, so the referee must pass,
+// see every partner and find no key change on the desk. (It checks the plumbing: admin login,
+// the desk's store, the partners' key files and logs.)
+func TestScorecardCalmWorld(t *testing.T) {
+	reseed(t)
+	time.Sleep(3 * time.Second) // a few sim hours: let the partners send something
+	cmd := exec.Command(filepath.Join(repoRoot, "bin", "keyrot-world"), "score")
+	cmd.Dir = repoRoot
+	out, err := cmd.CombinedOutput()
+	t.Logf("%s", out)
+	if err != nil {
+		t.Fatalf("keyrot-world score: %v", err)
+	}
+	sc := referee(t)
+	if !sc.Pass || len(sc.Changes) != 0 {
+		t.Fatalf("calm world: pass %v, changes %+v, problems %v", sc.Pass, sc.Changes, sc.Problems)
+	}
 }
