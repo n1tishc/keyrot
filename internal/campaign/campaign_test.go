@@ -440,6 +440,27 @@ func TestNoRemovalWhilePartnerIsFailing(t *testing.T) {
 	}
 }
 
+// TestNoRemovalWhilePartnerIsDark: the partner switched, then nothing of theirs got through
+// for ten days (our gateway's host key changed, say). The old key's silence in those days is
+// no evidence: keyrot waits until the partner logs in again.
+func TestNoRemovalWhilePartnerIsDark(t *testing.T) {
+	old := edKey(t, "delta-mft01")
+	s := newSim(t, "delta", old)
+	s.login(old)
+	newKey := edKey(t, "delta-2026")
+	s.partner(desk.ActionPublicKey, "", newKey)
+	s.step()
+	s.run(3*day, 6*time.Hour, func() { s.login(newKey) })
+	s.run(10*day, 6*time.Hour, nil) // dark
+	if len(s.removed()) != 0 || !strings.Contains(s.r.Note, "gone quiet") {
+		t.Fatalf("removed while the partner was dark: %v (%s)", s.removed(), s.r.Note)
+	}
+	s.run(2*day, 6*time.Hour, func() { s.login(newKey) })
+	if len(s.removed()) != 1 {
+		t.Fatalf("not removed after the partner came back: %v (%s)", s.removed(), s.r.Note)
+	}
+}
+
 // A partner that switched everything: its old key still counts as in use until the quiet window
 // has passed (the notice period is shorter), but nothing uses it, so there is nobody to chase.
 // (Found in a live run: keyrot told Cobalt a server still used the old key; none did.)

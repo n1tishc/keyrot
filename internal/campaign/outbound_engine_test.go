@@ -207,8 +207,14 @@ func TestOutboundEngineJobsFailThenBlocked(t *testing.T) {
 		_ = e2.Reconcile(ctx)
 	}
 	outs, _ := e2.OutRotations(ctx, false)
+	if vs2["corvid"].logins != 1 || outs[0].Halted != "" || outs[0].Unsure.IsZero() {
+		t.Fatalf("logins %d, halted %q: want one attempt, then holding", vs2["corvid"].logins, outs[0].Halted)
+	}
+	r2.real = r2.real.Add(UnsureMax / 60) // the rig runs at x60; none of our jobs get through
+	_ = e2.Reconcile(ctx)
+	outs, _ = e2.OutRotations(ctx, false)
 	if vs2["corvid"].logins != 1 || outs[0].Halted == "" {
-		t.Fatalf("logins %d, halted %q: want one attempt, then stop", vs2["corvid"].logins, outs[0].Halted)
+		t.Fatalf("logins %d, halted %q: want no more attempts, and a halt", vs2["corvid"].logins, outs[0].Halted)
 	}
 	if _, err := e2.ResumeOut(ctx, "corvid", "vendor unblocked our IP"); err != nil {
 		t.Fatal(err)

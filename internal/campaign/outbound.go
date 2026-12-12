@@ -14,6 +14,7 @@ package campaign
 //	DONE              ticket closed, old private key deleted
 
 import (
+	"cmp"
 	"fmt"
 	"regexp"
 	"slices"
@@ -125,9 +126,18 @@ type OutRotation struct {
 	RemoveAsked   time.Time `json:"remove_asked,omitzero"`
 	RemoveClaimed time.Time `json:"remove_claimed,omitzero"`
 
+	// Unsure: keyrot's last login at the vendor was inconclusive (timed out, or the handshake
+	// was cut), and no login has answered since. keyrot cannot tell a vendor's maintenance window
+	// from a block on our egress IP by its own login, so it probes again only once one of OUR
+	// scheduled jobs has got through after it: that proves the path is open and the IP not
+	// blocked. UnsureCount counts inconclusive logins in a row; the second one halts.
+	Unsure      time.Time `json:"unsure,omitzero"`
+	UnsureCount int       `json:"unsure_count,omitempty"`
+
 	// Halted: keyrot stops acting (no probes, no key moves) and a person takes over. Set when a
-	// probe was inconclusive (the vendor may be blocking our IP), when our transfers fail, or
-	// when the vendor wants something our policy does not allow.
+	// probe was inconclusive twice in a row, or nothing got through for UnsureMax after one,
+	// when our transfers fail at authentication, or when the vendor wants something our policy
+	// does not allow.
 	Halted   string    `json:"halted,omitempty"`
 	HaltedAt time.Time `json:"halted_at,omitzero"`
 	Note     string    `json:"note,omitempty"`
@@ -231,12 +241,21 @@ func (s *outStepper) readProbes() {
 		}
 		s.r.ProbesSeen = p.ID
 		if p.Outcome == ProbeInconclusive {
-			// Not a "no" from the vendor: a cut handshake is what a blocked IP looks like, and
-			// trying again would only deepen the block for our production jobs too.
-			s.halt("our %s login at %s was inconclusive (%s): the vendor may be blocking our egress IP; keyrot will not try again",
-				p.Kind, s.r.Endpoint, short(p.Error))
+			// Not a "no" from the vendor. A cut handshake or a timeout is what a blocked IP looks
+			// like, and also what a vendor's maintenance window looks like: trying again at once
+			// could deepen a block that hits our production jobs too. Wait for one of our jobs
+			// to get through; a second inconclusive login in a row is no maintenance window.
+			s.r.UnsureCount++
+			if s.r.UnsureCount >= 2 {
+				s.halt("our %s login at %s was inconclusive again (%s), after one of our jobs had got through: "+
+					"the vendor may be blocking our logins; keyrot will not try again", p.Kind, s.r.Endpoint, short(p.Error))
+				continue
+			}
+			s.r.Unsure = p.At
+			s.event("our %s login was inconclusive (%s): no more logins until one of our jobs gets through", p.Kind, short(p.Error))
 			continue
 		}
+		s.r.Unsure, s.r.UnsureCount = time.Time{}, 0
 		switch p.Kind {
 		case ProbeNewTransfer:
 			if p.Outcome == ProbeOK {
@@ -369,8 +388,41 @@ func (s *outStepper) oldDeadInProduction() (outlog.Transfer, bool) {
 	return outlog.Transfer{}, false
 }
 
-// probe asks the engine for one login at the vendor, if the budget allows a failure.
+// UnsureMax is how long keyrot waits after an inconclusive login for one of our jobs to get
+// through before it halts: longer than a maintenance window, shorter than a ban.
+const UnsureMax = 48 * time.Hour
+
+// unsure handles an inconclusive login that no later login has answered. It reports whether
+// keyrot must hold its logins: until one of our jobs gets through after it.
+func (s *outStepper) unsure() bool {
+	if s.r.Unsure.IsZero() {
+		return false
+	}
+	for _, j := range s.v.Jobs {
+		if j.OK && j.SimTime.After(s.r.Unsure) {
+			s.event("our transfer at %s got through: the path to %s is open again", j.SimTime.Format("2006-01-02 15:04"), s.r.Endpoint)
+			s.r.Unsure = time.Time{}
+			return false
+		}
+	}
+	if s.v.Now.Sub(s.r.Unsure) >= UnsureMax {
+		s.halt("nothing has got through to %s since our inconclusive login at %s, not even our own jobs, for %s: "+
+			"the vendor is down or blocking our egress IP", s.r.Endpoint, s.r.Unsure.Format("2006-01-02 15:04"), days(UnsureMax))
+		return true
+	}
+	return true
+}
+
+// probe asks the engine for one login at the vendor, if the budget allows a failure and no
+// inconclusive login is still unanswered.
 func (s *outStepper) probe(k ProbeKind, why string) bool {
+	if s.unsure() {
+		if s.r.Halted == "" {
+			s.r.Note = fmt.Sprintf("holding (%s): our login at %s was inconclusive; waiting for one of our jobs to get through before trying again",
+				why, s.r.Unsure.Format("2006-01-02 15:04"))
+		}
+		return false
+	}
 	if s.v.Failures >= s.v.Policy.Budget {
 		s.r.Note = fmt.Sprintf("holding (%s): %d failed login(s) against %s in the last %s, budget %d; waiting for them to age out",
 			why, s.v.Failures, s.r.Endpoint, days(s.v.Policy.Window), s.v.Policy.Budget)
@@ -473,6 +525,7 @@ func (s *outStepper) cutover(emergency bool) {
 }
 
 func (s *outStepper) proving() {
+	var notKey string // the latest failure that was not about our key
 	for _, j := range s.v.Jobs {
 		if j.Fingerprint == s.r.OldFP && j.SimTime.After(s.r.CutoverAt) {
 			// A job that STARTED after the pointer moved, and still used the old key: our MFT has
@@ -483,6 +536,13 @@ func (s *outStepper) proving() {
 			return
 		}
 		if j.Fingerprint != s.r.NewFP || j.SimTime.Before(s.r.CutoverAt) {
+			continue
+		}
+		if !j.OK && j.ErrorKind != sshx.KindAuthFailed {
+			// Timed out, unreachable, cut off: the network or the vendor's server, not our key.
+			// Moving our jobs back to the old key would not help them; wait for the next one.
+			notKey = fmt.Sprintf("our transfer at %s failed for a reason that is not our key (%s %s); waiting for the next one",
+				j.SimTime.Format("2006-01-02 15:04"), j.ErrorKind, short(j.Error))
 			continue
 		}
 		if !j.OK {
@@ -502,7 +562,7 @@ func (s *outStepper) proving() {
 		}
 	}
 	if s.r.ProductionAt.IsZero() {
-		s.r.Note = "waiting for our next scheduled transfer to use the new key"
+		s.r.Note = cmp.Or(notKey, "waiting for our next scheduled transfer to use the new key")
 		return
 	}
 	if !s.r.OldGoneAt.IsZero() {

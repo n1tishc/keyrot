@@ -266,7 +266,10 @@ func (e *Engine) reconcileOutOne(ctx context.Context, v VendorTarget, r OutRotat
 			if !t.SimTime.Before(r.Started) {
 				view.Jobs = append(view.Jobs, t)
 			}
-			if !t.OK && !t.SimTime.Before(since) {
+			// Only failures at authentication count against the budget: they are what the
+			// vendor's brute-force protection scores. A job that timed out or found the server
+			// down never reached it (a maintenance window must not stop keyrot for a week).
+			if !t.OK && t.ErrorKind == sshx.KindAuthFailed && !t.SimTime.Before(since) {
 				view.Failures++
 			}
 		}
@@ -407,6 +410,7 @@ func (e *Engine) ResumeOut(ctx context.Context, endpoint, why string) (OutRotati
 		now := e.clock.Now()
 		r.Events = append(r.Events, Event{At: now, State: State(r.State), Msg: fmt.Sprintf("resumed by a person (%s); was halted: %s", orDash(why), r.Halted)})
 		r.Halted, r.HaltedAt = "", time.Time{}
+		r.Unsure, r.UnsureCount = time.Time{}, 0 // the person has looked: logins may go on
 		return r, e.saveOut(ctx, r)
 	}
 	return OutRotation{}, fmt.Errorf("%s has no open key change", endpoint)

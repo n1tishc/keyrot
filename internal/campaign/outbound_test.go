@@ -80,7 +80,7 @@ func (w *outWorld) probeResult(outcome string) {
 
 func (w *outWorld) job(fp string, ok bool, kind string) {
 	w.v.Jobs = append(w.v.Jobs, outlog.Transfer{SimTime: w.v.Now, Endpoint: "corvid", Fingerprint: fp, OK: ok, ErrorKind: kind})
-	if !ok {
+	if !ok && kind == sshx.KindAuthFailed { // what the engine counts: what the vendor's Defender scores
 		w.v.Failures++
 	}
 }
@@ -210,7 +210,7 @@ func TestOutboundNewKeyFailsInProduction(t *testing.T) {
 	w.step()
 	w.probeResult(ProbeOK)
 	w.step()
-	w.after(time.Hour).job(newFP, false, sshx.KindError)
+	w.after(time.Hour).job(newFP, false, sshx.KindAuthFailed)
 	if acts := w.step(); !has(acts, OutPoint, w.r.OldPath) || w.r.Halted == "" {
 		t.Fatalf("want the pointer back on the old key and a halt: %+v", acts)
 	}
@@ -330,12 +330,73 @@ func TestOutboundProbeBudgetAndBlocks(t *testing.T) {
 	w.step()
 	w.probeResult(ProbeInconclusive) // handshake cut: what a blocked IP looks like
 	w.v.Failures = 0
-	acts := w.step()
-	if w.r.Halted == "" || len(acts) > 0 {
-		t.Fatalf("an inconclusive probe must stop keyrot: halted %q, acts %+v", w.r.Halted, acts)
+	if acts := w.step(); has(acts, OutProbe, "") || w.r.Unsure.IsZero() || !strings.Contains(w.r.Note, "waiting for one of our jobs") {
+		t.Fatalf("an inconclusive probe must stop keyrot's logins: acts %+v, note %q", acts, w.r.Note)
+	}
+	// Our own jobs fail too (the IP is blocked): keyrot never tries again, and halts.
+	w.after(day).job(oldFP, false, sshx.KindError)
+	if acts := w.step(); has(acts, OutProbe, "") || w.r.Halted != "" {
+		t.Fatalf("day 1: acts %+v, halted %q: want holding", acts, w.r.Halted)
+	}
+	if acts := w.after(day).step(); len(acts) > 0 || !strings.Contains(w.r.Halted, "not even our own jobs") {
+		t.Fatalf("day 2: acts %+v, halted %q: want a halt and no logins", acts, w.r.Halted)
 	}
 	if acts := w.after(day).step(); len(acts) > 0 {
 		t.Fatalf("acted while halted: %+v", acts)
+	}
+}
+
+// TestOutboundVendorMaintenance: the vendor's server is down for a few hours. keyrot's login
+// in the middle of it is inconclusive, our jobs time out; nothing of that is about our key.
+func TestOutboundVendorMaintenance(t *testing.T) {
+	w := newOutWorld(t)
+	w.step()
+	w.vendor(desk.ActionKeyAdded, "done")
+	w.step()
+	w.probeResult(ProbeInconclusive) // maintenance began
+	w.step()
+	w.after(2*time.Hour).job(oldFP, false, sshx.KindTimeout)
+	if acts := w.step(); has(acts, OutProbe, "") || w.r.Halted != "" {
+		t.Fatalf("during maintenance: acts %+v, halted %q", acts, w.r.Halted)
+	}
+	if w.v.Failures != 1 {
+		t.Fatalf("failures %d: a timed-out job must not count against the budget", w.v.Failures)
+	}
+	w.after(4*time.Hour).job(oldFP, true, "") // back up: our job got through
+	if !has(w.step(), OutProbe, string(ProbeNewTransfer)) {
+		t.Fatalf("no new proof after our job got through (note %q)", w.r.Note)
+	}
+	w.probeResult(ProbeOK)
+	w.step()
+	w.probeResult(ProbeOK)
+	if !has(w.step(), OutPoint, w.r.NewPath) {
+		t.Fatal("no cutover")
+	}
+	w.wantState(OutProving)
+	// A second maintenance night, after the cutover: the job with the new key times out.
+	w.after(3*time.Hour).job(newFP, false, sshx.KindTimeout)
+	if acts := w.step(); has(acts, OutPoint, w.r.OldPath) || w.r.Halted != "" || !strings.Contains(w.r.Note, "not our key") {
+		t.Fatalf("a timeout must not roll back our key: acts %+v, halted %q, note %q", acts, w.r.Halted, w.r.Note)
+	}
+	w.after(4*time.Hour).job(newFP, true, "")
+	w.after(day).step()
+	w.wantState(OutAwaitingRemoval)
+}
+
+// TestOutboundInconclusiveTwice: after our job got through, keyrot's next login is cut off
+// again: that is the vendor stopping keyrot, not a maintenance window.
+func TestOutboundInconclusiveTwice(t *testing.T) {
+	w := newOutWorld(t)
+	w.step()
+	w.vendor(desk.ActionKeyAdded, "done")
+	w.step()
+	w.probeResult(ProbeInconclusive)
+	w.step()
+	w.after(time.Hour).job(oldFP, true, "")
+	w.step()
+	w.probeResult(ProbeInconclusive)
+	if acts := w.step(); len(acts) > 0 || !strings.Contains(w.r.Halted, "inconclusive again") {
+		t.Fatalf("acts %+v, halted %q: want a halt", acts, w.r.Halted)
 	}
 }
 

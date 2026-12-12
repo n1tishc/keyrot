@@ -460,6 +460,10 @@ func (s *stepper) removal() {
 			s.r.Note = fmt.Sprintf("not removing: failed logins from the partner's IP %v (defender score %d)", s.v.FailIPs, s.v.FailScore)
 			return
 		}
+		if dark, why := s.partnerDark(); dark {
+			s.r.Note = "not removing: " + why
+			return
+		}
 		for _, i := range unused {
 			k := &s.r.OldKeys[i]
 			t := now
@@ -483,6 +487,32 @@ func (s *stepper) removal() {
 		}
 		s.r.Note = "old key(s) kept: " + strings.Join(why, "; ")
 	}
+}
+
+// DarkFloor is the shortest silence of a partner's NEW key that counts as the partner being
+// dark (when its own rhythm is faster).
+const DarkFloor = 24 * time.Hour
+
+// partnerDark reports whether the partner has stopped logging in altogether: its new key is
+// silent for longer than three of its own longest gaps (at least DarkFloor). An old key's
+// silence is evidence only while the partner is otherwise logging in: when nothing gets through
+// (a network outage, a changed host key, their servers down), every key is silent, and a server
+// still on the old key would fail the day the partner comes back.
+func (s *stepper) partnerDark() (bool, string) {
+	u, seen := s.v.Use(s.r.NewFP)
+	if !seen {
+		return false, ""
+	}
+	asOf := s.v.Now
+	if s.v.Coverage.Known && s.v.Coverage.To.Before(asOf) {
+		asOf = s.v.Coverage.To
+	}
+	w := telemetry.QuietWindow(u, DarkFloor)
+	if quiet := asOf.Sub(u.LastUsed); quiet > w {
+		return true, fmt.Sprintf("the partner itself has gone quiet: no login with its new key since %s (%s); "+
+			"an old key's silence proves nothing while nothing gets through", u.LastUsed.Format("2006-01-02 15:04"), days(quiet))
+	}
+	return false, ""
 }
 
 // oldStillInUse handles old keys still in use after the notice period. A key last used before
