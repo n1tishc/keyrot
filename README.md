@@ -697,6 +697,17 @@ lets keyrot run on its own, plays the chaos on the sim clock, and ends with the 
 | `bad-partner-week` | 7 | Every partner gets it wrong its own way. Atlas replaces our key; Bering wants RSA-4096; Corvid and Atlas each have a maintenance window; on day 3 **our gateway comes back from a rebuild with new host keys**. CI runs this one. |
 | `inbound-migration` | 14 | The demo story (the base scenario), inbound only. |
 
+What `calm` and `bank-freeze` did when run (both PASS, no failed transfers):
+* `calm`: Cobalt, Delta, Echo and Fjord were done in 9.2–11.5 days, of which 0.2–2.5 days were
+  waiting on the partner and about 9 were planned (notice, quiet window, watch). The vendors took
+  1.2–4.4 days. Borealis was still at AWAITING_SWITCH on day 21: even with nothing going wrong,
+  its year-end freeze holds it.
+* `bank-freeze`: Cobalt was done in 9.1 days. Borealis said nothing through the freeze and was
+  STUCK (a person needed) on 4 January. It replied that afternoon with RSA-2048, which was
+  refused, then sent an Ed25519 key. It switched on day 31. On day 35 its old key is still
+  authorized, with removal scheduled for 28 January (day 45) after its 14 days' notice. The
+  pack shows the wait, not the end of it.
+
 Packs live in `world/scenarios/`; each `extends: ../scenario.yaml` and changes only the fields it
 names. Chaos is done to the world for real, by a runner beside it (world tooling, never keyrot):
 * `vendor_maintenance` pauses the vendor's container. Connections open and then nothing answers.
