@@ -239,6 +239,40 @@ Design notes, all learned against the real server:
   control connection's TLS session) is kept on. Go's session cache is keyed by `ServerName`, so
   the client sets it explicitly for both connections.
 
+## Inbound: partner accounts on our MFT gateway
+
+Everything above is **outbound**: keyrot holds the private key and logs in to a vendor. The
+**inbound** direction (partners log in to our gateway, the usual Axway SecureTransport case)
+reverses who holds what:
+
+| | Outbound (vendor endpoints) | Inbound (`gateways:` in the inventory) |
+|---|---|---|
+| Private key | ours (`<endpoint>.current`) | **the partner's**, never seen by keyrot |
+| Public key lives in | the vendor's `authorized_keys` / API | our gateway's user record (`public_keys[]`), behind its admin API |
+| Who can make the new key | keyrot (GENERATE) | only the partner: keyrot can ask and wait |
+| Proof the new key works | keyrot logs in with it (`Prober`) | the gateway's login log shows the partner using it |
+| Proof the old key is retired | keyrot's login with it is *rejected* | no login with it for N days, then removal |
+| keyrot's access | SFTP as the service account | admin API key + the gateway's log file; no shell, no `docker exec` |
+
+The world (`world/`) uses **SFTPGo 2.8.0**, a real MFT product, because SecureTransport has no
+public image or trial. A spike against the real server established the facts the design rests on:
+
+* **Telemetry per key exists.** A successful key login is logged as
+  `{"sender":"login","username":…,"ip":…,"method":"publickey: SHA256:<fp>:<comment> (<type>)"}`.
+  Failed logins (`connection_failed`, debug level) carry no fingerprint. The Defender API
+  (`/api/v2/defender/hosts`) gives the score and ban for each IP instead.
+* **`PUT /api/v2/users/{name}` is a full replace.** Omitting `public_keys` deletes every key, and
+  omitting `status` disables the account (reproduced on the real server by
+  `TestNaivePutWipesAccount`). `internal/sftpgo` edits the raw JSON read-modify-write, then re-reads
+  and checks the result. A key that vanished means a concurrent edit, and the operation fails.
+* **The Defender bans per IP and counts a failed key login once per session.** Every partner the
+  host connects as shares one IP (the Docker bridge gateway), so one partner's failures would ban
+  all of them. Partner bots therefore need their own containers (their own IPs).
+* **Key age has no field on the gateway.** keyrot records when it added a key, and under which
+  change, in the user's admin-only `additional_info` as `{"keyrot":{"keys":{"<fp>":{"added":…,"ref":…}}}}`,
+  so the gateway stays the system of record. Free text an admin left there is never overwritten.
+  In that case age falls back to a `created=` tag, then to keyrot's first sighting.
+
 ## Threat model (brief)
 
 | Threat | Mitigation in keyrot |

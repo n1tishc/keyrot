@@ -57,6 +57,10 @@ make demo      # scan -> audit -> rotate-all (while a transfer job runs) -> audi
   notice emails and exports an iCalendar file with notify-by reminders.
 * **Programme sizing**: `keyrot simulate --endpoints 17000` plans a synthetic estate with the same
   planner: statuses, weekly rotations and notices, the peak week and the engine time it needs.
+* **Inbound partners on a real MFT gateway** (`keyrot gateway`): partners log in to *our*
+  gateway, an SFTPGo server (a real third-party MFT product) standing in for Axway
+  SecureTransport. Partners own their private keys, so keyrot reads their public keys through the
+  gateway's admin API and learns which key each login used from the gateway's log.
 * **Fleet lab**: 20 more vendors (16 SFTP, 4 FTPS) in a separate compose project; `rotate --all
   --concurrency 8` rotates the fleet in about 8 s with live traffic on both protocols, 0 failed.
 * **Operator console**: `keyrot tui` shows status, findings and the programme per endpoint, and runs
@@ -324,6 +328,70 @@ log shows `Accepted publickey` for the new key's fingerprint, `sftp` with the ol
 `Permission denied`, and `authorized_keys` holds only the new key. The file stays in the vendor's
 `upload/` folder until the next `make fleet-seed`.
 
+## Inbound: partners on a real MFT gateway (`keyrot gateway`)
+
+```bash
+make world-up                                        # SFTPGo 2.8.0: SFTP 127.0.0.1:2400, API/WebAdmin http://127.0.0.1:8400
+./bin/keyrot -i world/inventory.yaml gateway scan    # every partner account, key, age and LAST USED
+./bin/keyrot -i world/inventory.yaml gateway audit   # 11 violations, 1 warning (exit 2)
+make test-world                                      # world tests against the running gateway
+```
+```
+our-gateway  [sftpgo]  partners connect to sftp://127.0.0.1:2400  admin API http://127.0.0.1:8400
+  8 account(s), 8 key(s); telemetry: 11 login(s) in .state/gateway-logs/sftpgo.log
+
+  ACCOUNT     PARTNER             STATE       #  TYPE     BITS  ADDED                    LAST USED             FINGERPRINT           COMMENT
+  borealis    Borealis Bank       enabled     1  rsa      2048  2023-04-11               2026-12-12 07:41 (2)  SHA256:Rf/lUVmVjyH/…  borealis-prod-2023
+  cobalt      Cobalt Health       enabled     1  ed25519  256   2026-11-22               2026-12-12 07:41 (3)  SHA256:fSFHrKYcfpJR…  cobalt-mft01
+  delta       Delta Logistics     enabled     1  rsa      4096  2026-09-23               2026-12-12 07:41 (2)  SHA256:ACLGUvc8mW8I…  delta-sftp-2026
+                                              2  rsa      2048  2022-02-07               2026-12-12 07:41 (1)  SHA256:t3IhEy4Tvlie…  delta-legacy-batch
+  echo        Echo Freight        enabled+pw  1  ed25519  256   2026-12-12 (first_seen)  2026-12-12 07:41 (1)  SHA256:kvj9kVkinsdZ…  echo@freight-gw
+  fjord       Fjord Insurance     enabled     1  ed25519  256   2026-11-12               2026-12-12 07:41 (1)  SHA256:0chj3EwGbcwJ…  fjord-prod
+  granite     Granite Retail      MISSING     -                                                                (no keys)             
+  fjord_test  (not in inventory)  enabled     1  ed25519  256   2026-11-12               2026-12-12 07:41 (1)  SHA256:0chj3EwGbcwJ…  fjord-prod
+  hollis      (not in inventory)  disabled    1  ed25519  256   2021-08-30               never seen            SHA256:HMK1D88KMGpe…  hollis-2021
+```
+
+Everything above runs in the **outbound** direction: we hold the private key and log in to the
+vendor. Companies running Axway SecureTransport mostly see the other direction: **partners log in to
+our gateway**, which changes the problem:
+
+* **We can't rotate a partner's key.** The partner owns the private key. We can only ask for a new
+  public key, add it *next to* the old one, and wait.
+* **We can't test a partner's key either**, so the evidence that a partner switched is the
+  gateway's login log. SFTPGo records the fingerprint of the key behind every login (`"method":
+  "publickey: SHA256:…"`). keyrot reads the log file, the way a SIEM feed would, and shows `LAST USED`
+  per key. In the seeded world, Delta's 2022 RSA-2048 key is weak and four years old, *and still in
+  use*: deleting it would break one of Delta's servers.
+* **Keys live in the product's database**, behind its admin API, on virtual accounts with no
+  `~/.ssh`. keyrot gets an admin API key and the log, and nothing else. It has no shell on the
+  gateway, and a test checks that keyrot's code never shells out to `docker`.
+
+`world/` is a separate compose project with a *real* MFT product, SFTPGo (AGPL, `drakkan/sftpgo`).
+Axway SecureTransport has no public image or trial. SFTPGo has the same concepts: accounts with
+several login keys, an admin REST API, key-only login settings, and a brute-force **Defender**
+that bans IPs. `world/.state/` is our side (the API key, the gateway log, keyrot's state).
+`world/.partners/` is the partners' side (their private keys), which keyrot never reads.
+`bin/keyrot-world` plays the gateway admins and the partners: it seeds accounts through the API,
+back-dates when each key was registered, and has every partner log in over real SFTP.
+
+Gateway audit codes (on top of the key rules): `UNMANAGED_ACCOUNT` (an account no partner in the
+inventory owns: a test account, a partner that left), `MISSING_ACCOUNT` (onboarding not finished),
+`PASSWORD_LOGIN` (a partner account that accepts passwords). A key's age comes from the date
+recorded when it was added to the gateway (kept in the account's admin-only `additional_info`), then
+a `created=` tag, then the first time keyrot saw it.
+
+**The API trap.** SFTPGo's `PUT /api/v2/users/{name}` replaces the *whole* user. A PUT that carries
+only the field you meant to change deletes every public key and disables the account.
+`TestNaivePutWipesAccount` shows this on the real server. keyrot's client therefore does a
+read-modify-write on the raw JSON, so unknown fields travel back untouched. It then re-reads the
+account and checks that no other key disappeared, which catches a concurrent admin edit. It
+refuses to remove an account's last key.
+
+Next steps ([plan](#roadmap)): partner bots on their own schedules and IPs, then a rotation
+campaign that waits days (scaled time) for each partner's new key and the logs showing the switch.
+Only then does it remove the old key, without tripping the Defender ban on the partner's IP.
+
 ## Sizing the programme: `keyrot simulate`
 
 ```bash
@@ -541,6 +609,11 @@ would otherwise resurrect revoked keys.
 - [x] Slice 7 – FTPS client certificate rotation (mutual TLS), server certificate pinning
 - [x] Slice 8 – AWS Systems Manager backend (run live against a hybrid node, then torn down); rollback keeps the overlap
 - [x] Slice 9 – vendor rotation programme (`keyrot program`); Connect:Direct and mainframe documented in [ARCHITECTURE](docs/ARCHITECTURE.md#connectdirect-and-the-mainframe-documented-not-built)
+- [x] Slice 10 – inbound: partner accounts on a real MFT gateway (SFTPGo), `keyrot gateway scan|audit`, login telemetry per key
+- [ ] Slice 11 – partner bots (own keys, schedules and IPs; scripted human behaviour)
+- [ ] Slice 12 – inbound rotation campaign: request → validate → stage → wait for the switch in the logs → revoke (scaled time)
+- [ ] Slice 13 – scorecard: partner transfers failed, Defender bans caused, time waiting on partners
+- [ ] Slice 14 – outbound to vendors that run their own MFT (keys changed only through tickets)
 - [ ] AS2 signing-certificate rotation: designed (trading partner trusts old + new via OpenAS2's
       `x509_alias_fallback` during the overlap, verified by a signed MDN) but not built. It needs an
       OpenAS2 partner image built from source, which hasn't been set up yet.

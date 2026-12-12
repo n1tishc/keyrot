@@ -57,6 +57,29 @@ lab-reset: ## Destroy lab volumes, client keys and keyrot state, then start fres
 lab-logs: ## Tail sshd/vsftpd logs from all vendors
 	$(COMPOSE) logs -f --tail=50
 
+# ---------------------------------------------------------------- world (inbound, real MFT)
+# Partners log in to OUR gateway: SFTPGo (a real MFT product) standing in for Axway SecureTransport.
+# Use with:  ./bin/keyrot -i world/inventory.yaml gateway scan | gateway audit
+.PHONY: world-up
+world-up: build ## Start the world: SFTPGo gateway (:2400 SFTP, :8400 API/WebAdmin) + seeded partner accounts
+	./world/world.sh up
+
+.PHONY: test-world
+test-world: build ## Run the world tests against the running gateway (make world-up first)
+	go test -tags world -count=1 -v ./test/world/...
+
+.PHONY: world-seed
+world-seed: ## Re-seed the gateway's partner accounts to their starting state (keeps partner keys)
+	./world/world.sh seed
+
+.PHONY: world-down
+world-down: ## Stop the world (keeps the gateway's database)
+	./world/world.sh down
+
+.PHONY: world-reset
+world-reset: ## Destroy the gateway, partner keys and keyrot's world state, then start fresh
+	./world/world.sh reset
+
 # ---------------------------------------------------------------- fleet (20 more vendors)
 # Separate compose project, inventory, keys and state: the 4-vendor lab is untouched.
 # Use with:  ./bin/keyrot -i lab/fleet/inventory.yaml <command>

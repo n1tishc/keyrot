@@ -38,10 +38,15 @@ const (
 	CertExpired         Code = "CERT_EXPIRED"         // a trusted client certificate is past NotAfter
 	CertExpiring        Code = "CERT_EXPIRING"        // our client certificate expires within the warning horizon
 	ServerCertExpiring  Code = "SERVER_CERT_EXPIRING" // the vendor's TLS server certificate expires soon (or has)
+
+	// Gateway (inbound) codes: accounts partners use to log in to our MFT gateway.
+	UnmanagedAccount Code = "UNMANAGED_ACCOUNT" // account on the gateway that no partner in inventory owns
+	MissingAccount   Code = "MISSING_ACCOUNT"   // partner in inventory has no account on the gateway
+	PasswordLogin    Code = "PASSWORD_LOGIN"    // partner account may log in with a password (policy: keys only)
 )
 
 // AllCodes lists codes in display order.
-var AllCodes = []Code{ScanFailed, InsecurePermissions, UnknownKey, CertExpired, WeakAlgorithm, WeakKeySize, KeyTooOld,
+var AllCodes = []Code{ScanFailed, InsecurePermissions, UnmanagedAccount, MissingAccount, PasswordLogin, UnknownKey, CertExpired, WeakAlgorithm, WeakKeySize, KeyTooOld,
 	DuplicateKey, UnparseableKey, CertExpiring, ServerCertExpiring, RotationDue}
 
 // AgeSource says where a key's creation date came from.
@@ -51,6 +56,7 @@ const (
 	AgeFromComment   AgeSource = "comment"    // created=YYYY-MM-DD tag
 	AgeFromFirstSeen AgeSource = "first_seen" // first time keyrot observed it (lower bound)
 	AgeFromCert      AgeSource = "not_before" // certificate validity start
+	AgeFromRegistry  AgeSource = "registered" // date recorded when the key was added to the gateway
 )
 
 // KeyObservation is one authorized key on one endpoint, as seen by a scan.

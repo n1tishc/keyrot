@@ -19,6 +19,8 @@ type Inventory struct {
 	Settings  Settings   `yaml:"settings"`
 	Policy    Policy     `yaml:"policy"`
 	Endpoints []Endpoint `yaml:"endpoints"`
+	// Gateways are MFT servers we operate that partners log in to (inbound). See gateway.go.
+	Gateways []Gateway `yaml:"gateways"`
 
 	// baseDir is the directory containing the inventory file; relative paths resolve against it.
 	baseDir string
@@ -237,14 +239,17 @@ func (inv *Inventory) applyDefaults() {
 			inv.Endpoints[i].Backend = BackendAuthorizedKeys
 		}
 	}
+	for i := range inv.Gateways {
+		inv.Gateways[i].applyDefaults()
+	}
 }
 
 func (inv *Inventory) validate() error {
-	if len(inv.Endpoints) == 0 {
-		return errors.New("inventory has no endpoints")
+	if len(inv.Endpoints) == 0 && len(inv.Gateways) == 0 {
+		return errors.New("inventory has no endpoints and no gateways")
 	}
 	seen := map[string]bool{}
-	var errs []error
+	errs := []error{inv.validateGateways()}
 	for i, e := range inv.Endpoints {
 		where := fmt.Sprintf("endpoints[%d]", i)
 		if e.Name == "" {

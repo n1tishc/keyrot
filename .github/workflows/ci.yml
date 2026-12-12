@@ -136,3 +136,30 @@ jobs:
       - name: Tear down
         if: always()
         run: docker compose -f lab/docker-compose.yml down -v
+
+  world:
+    name: world (real MFT gateway, inbound)
+    runs-on: ubuntu-latest
+    needs: unit
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Start the SFTPGo gateway and seed partner accounts
+        run: make world-up
+
+      - name: World tests (audit through the admin API, add/remove a partner key, PUT trap)
+        run: make test-world
+
+      - name: Gateway scan + audit (audit exits 2 on the seeded violations)
+        run: |
+          ./bin/keyrot -i world/inventory.yaml gateway scan
+          set +e; ./bin/keyrot -i world/inventory.yaml gateway audit; code=$?; set -e
+          test "$code" -eq 2
+
+      - name: Gateway logs on failure
+        if: failure()
+        run: docker compose -f world/docker-compose.yml logs --no-color --tail=200

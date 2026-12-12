@@ -1,0 +1,47 @@
+# keyrot world inventory: the INBOUND side. Trading partners log in to our MFT gateway (SFTPGo,
+# standing in for Axway SecureTransport). Partners own their private keys; keyrot sees only the
+# public keys on each account (admin API) and which key every login used (the gateway's log).
+#
+# Use with:  ./bin/keyrot -i world/inventory.yaml gateway scan | gateway audit
+
+settings:
+  state_dir: .state/keyrot          # keyrot's SQLite + audit log for the world (gitignored)
+  keys_dir: .state/keyrot/keys      # unused inbound (partners hold the keys); kept out of lab/
+
+policy:
+  allowed_key_types: [ssh-ed25519, ecdsa-sha2-nistp256, ecdsa-sha2-nistp384, ssh-rsa]
+  min_rsa_bits: 3072
+  max_key_age_days: 90
+  rotation_due_warning_days: 14
+  vendor_notice_days: 7             # partners hear about a key change this far ahead
+
+gateways:
+  - name: our-gateway
+    product: sftpgo
+    api_url: http://127.0.0.1:8400
+    api_key_file: .state/gateway.apikey     # handed to the EDT team by the gateway admins (0600)
+    login_log: .state/gateway-logs/sftpgo.log
+    sftp_host: 127.0.0.1
+    sftp_port: 2400
+    # The partners the EDT team owns. An account on the gateway that is not listed here is
+    # reported as UNMANAGED_ACCOUNT.
+    partners:
+      - account: borealis
+        partner: Borealis Bank
+        contact: sftp-support@borealis-bank.example
+        notice_days: 14            # the bank's change calendar needs two weeks
+      - account: cobalt
+        partner: Cobalt Health
+        contact: integrations@cobalt-health.example
+      - account: delta
+        partner: Delta Logistics
+        contact: mft-support@delta-logistics.example
+      - account: echo
+        partner: Echo Freight
+        contact: edi@echo-freight.example
+      - account: fjord
+        partner: Fjord Insurance
+        contact: b2b@fjord-insurance.example
+      - account: granite
+        partner: Granite Retail
+        contact: edi-onboarding@granite-retail.example   # onboarding in progress
