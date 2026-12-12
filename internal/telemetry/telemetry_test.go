@@ -222,3 +222,17 @@ func TestPartialLineAndOldWorldLines(t *testing.T) {
 		t.Fatalf("coverage %v, want the world start (the file predates it)", cov.Start)
 	}
 }
+
+// Silence is counted only up to the last read of the log: unread time proves nothing.
+func TestSilenceEndsAtTheLastRead(t *testing.T) {
+	u := KeyUse{Logins: 1, LastUsed: s0}
+	cov := Coverage{Start: s0.Add(-30 * day), To: s0.Add(8*day - 30*time.Minute), Known: true}
+	// At now the key has been silent 8 days, but the log was read only up to 30 minutes ago.
+	if v, why := Judge(u, true, cov, s0.Add(8*day), 8*day); v == Unused {
+		t.Fatalf("counted 30 unread minutes as silence: %s", why)
+	}
+	cov.To = s0.Add(8 * day)
+	if v, _ := Judge(u, true, cov, s0.Add(8*day), 8*day); v != Unused {
+		t.Fatalf("with the log read up to now: %s", v)
+	}
+}

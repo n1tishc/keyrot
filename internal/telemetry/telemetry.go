@@ -298,10 +298,16 @@ func QuietWindow(u KeyUse, floor time.Duration) time.Duration {
 	return floor
 }
 
-// Judge decides whether a key is in use at now, with a reason a person can check.
+// Judge decides whether a key is in use at now, with a reason a person can check. Silence is
+// measured up to the last complete read of the log, not up to now: time the log has not been
+// read yet is not evidence of anything.
 func Judge(u KeyUse, seen bool, cov Coverage, now time.Time, floor time.Duration) (Verdict, string) {
 	w := QuietWindow(u, floor)
-	if seen && now.Sub(u.LastUsed) < w {
+	asOf := now
+	if cov.Known && cov.To.Before(asOf) {
+		asOf = cov.To
+	}
+	if seen && asOf.Sub(u.LastUsed) < w {
 		return InUse, fmt.Sprintf("last used %s from %s (%d logins; quiet window %s)",
 			u.LastUsed.Format("2006-01-02 15:04"), u.LastIP, u.Logins, days(w))
 	}
@@ -310,15 +316,15 @@ func Judge(u KeyUse, seen bool, cov Coverage, now time.Time, floor time.Duration
 		return Unknown, "no telemetry: the gateway log has not been read"
 	case now.Sub(cov.To) > MaxStale:
 		return Unknown, fmt.Sprintf("telemetry is stale: the log was last read %s", cov.To.Format("2006-01-02 15:04"))
-	case cov.Start.After(now.Add(-w)):
+	case cov.Start.After(asOf.Add(-w)):
 		return Unknown, fmt.Sprintf("the log covers only since %s; proving the key unused needs %s of coverage",
 			cov.Start.Format("2006-01-02 15:04"), days(w))
 	}
 	if !seen {
-		return Unused, fmt.Sprintf("never seen in %s of complete log coverage", days(now.Sub(cov.Start)))
+		return Unused, fmt.Sprintf("never seen in %s of complete log coverage", days(asOf.Sub(cov.Start)))
 	}
 	return Unused, fmt.Sprintf("last used %s, unseen for %s (quiet window %s, fully covered)",
-		u.LastUsed.Format("2006-01-02 15:04"), days(now.Sub(u.LastUsed)), days(w))
+		u.LastUsed.Format("2006-01-02 15:04"), days(asOf.Sub(u.LastUsed)), days(w))
 }
 
 func days(d time.Duration) string {

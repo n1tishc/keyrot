@@ -96,6 +96,10 @@ func TestCampaignCobalt(t *testing.T) {
 			t.Errorf("ticket has no %s", want)
 		}
 	}
+	// Cobalt switches every server at once: keyrot must never have claimed otherwise.
+	if contains(seq, desk.ActionOldKeyInUse) {
+		t.Error("keyrot told Cobalt an old key was still in use; nothing used it after the switch")
+	}
 	if !tk.Closed() {
 		t.Error("ticket left open")
 	}

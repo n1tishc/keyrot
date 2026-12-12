@@ -229,3 +229,38 @@ func TestEngineLeaseIsExclusive(t *testing.T) {
 		t.Fatalf("after release: %v", err)
 	}
 }
+
+// A rolled-back change keeps its ticket open for a person. A new start must open a new ticket,
+// not take that one over.
+func TestEngineStartDoesNotAdoptARolledBackTicket(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	e := r.mustEngine()
+	rs, err := e.Start(ctx, "gw", []string{"cobalt"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rb := rs[0]
+	rb.State = RolledBack
+	rb.Events = append(rb.Events, Event{At: r.clock.Now(), State: RolledBack, Msg: "ROLLED BACK"})
+	if err := e.save(ctx, rb); err != nil {
+		t.Fatal(err)
+	}
+	r.real = r.real.Add(2 * time.Minute) // a different minute: a different rotation ID
+	again, err := e.Start(ctx, "gw", []string{"cobalt"}, nil)
+	if err != nil || len(again) != 1 {
+		t.Fatal(again, err)
+	}
+	if again[0].TicketID == rb.TicketID || again[0].ID == rb.ID {
+		t.Fatalf("took over the rolled-back ticket %s", rb.TicketID)
+	}
+	all, _ := e.Rotations(ctx, true)
+	if len(all) != 2 {
+		t.Fatalf("%d rotations, want the rolled-back one kept plus the new one", len(all))
+	}
+	for _, x := range all {
+		if x.ID == rb.ID && (x.State != RolledBack || len(x.Events) != 2) {
+			t.Fatalf("rolled-back history changed: %+v", x)
+		}
+	}
+}

@@ -177,6 +177,12 @@ func (e *Engine) Rotations(ctx context.Context, all bool) ([]Rotation, error) {
 	return out, rows.Err()
 }
 
+func (e *Engine) exists(ctx context.Context, id string) (bool, error) {
+	var n int
+	err := e.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM rotations WHERE id=?`, id).Scan(&n)
+	return n > 0, err
+}
+
 func (e *Engine) save(ctx context.Context, r Rotation) error {
 	b, err := json.Marshal(r)
 	if err != nil {
@@ -217,10 +223,25 @@ func (e *Engine) Start(ctx context.Context, gateway string, accounts []string, r
 		if err != nil {
 			return out, fmt.Errorf("desk: %w", err)
 		}
+		// Only a ticket no rotation owns: a rolled-back change keeps its ticket open for a person,
+		// and must not be taken over (its history would be overwritten and its key replayed).
 		for _, tk := range open {
-			if tk.Kind == desk.KindKeyRotation && strings.HasPrefix(tk.Ref, "ROT-"+acct+"-") {
+			if tk.Kind != desk.KindKeyRotation || !strings.HasPrefix(tk.Ref, "ROT-"+acct+"-") {
+				continue
+			}
+			owned, err := e.exists(ctx, tk.Ref)
+			if err != nil {
+				return out, err
+			}
+			if !owned {
 				r.ID, r.TicketID = tk.Ref, tk.ID
 			}
+		}
+		if owned, err := e.exists(ctx, r.ID); err != nil || owned {
+			if err == nil {
+				err = fmt.Errorf("%s/%s: rotation %s already exists; try again in a minute", gateway, acct, r.ID)
+			}
+			return out, err
 		}
 		if r.TicketID == "" {
 			why := ""

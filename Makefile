@@ -73,12 +73,14 @@ test-campaign: build ## Long world test (~10 real min): keyrot runs a whole inbo
 	KEYROT_WORLD_LONG=1 go test -tags world -count=1 -v -timeout 20m -run TestCampaign ./test/world/...
 
 .PHONY: world-campaign
-world-campaign: build ## Demo: reseed, then key changes for every due partner plus Cobalt and Echo, run to the end (~30 real min)
+world-campaign: build ## Demo: reseed, start key changes (every due partner + Cobalt, Echo), drive them until Ctrl-C
 	./world/world.sh seed
 	./bin/keyrot -i world/inventory.yaml campaign start
 	./bin/keyrot -i world/inventory.yaml campaign start --account cobalt,echo
-	./bin/keyrot -i world/inventory.yaml campaign run --every 1s --until-done --for 45m
-	./bin/keyrot -i world/inventory.yaml campaign status --history
+	@echo "Borealis will ask whether the request is genuine. Answer it as a person, from another terminal:"
+	@echo "  ./bin/keyrot -i world/inventory.yaml campaign reply borealis \"Confirmed by phone with your support desk.\""
+	@echo "Watch: ./bin/keyrot -i world/inventory.yaml campaign status"
+	./bin/keyrot -i world/inventory.yaml campaign run --every 1s
 
 .PHONY: world-seed
 world-seed: ## Re-seed the gateway's partner accounts to their starting state (keeps partner keys)

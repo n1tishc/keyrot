@@ -434,8 +434,19 @@ keyrot runs that conversation itself, for every partner whose key is due:
 ./bin/keyrot -i world/inventory.yaml campaign run --every 1s    # drive them; or --once from cron
 ./bin/keyrot -i world/inventory.yaml campaign status --history
 ./bin/keyrot -i world/inventory.yaml campaign reply borealis "Confirmed by phone (TKT-0001)."
-make world-campaign     # all of it: every due partner plus Cobalt and Echo, to the end (~30 min)
+make world-campaign     # every due partner plus Cobalt and Echo, driven until Ctrl-C
 ```
+
+`make world-campaign` does not finish by itself, on purpose. Borealis asks whether the request is
+genuine, and nothing moves until a person answers with `campaign reply`. Rough durations, worked
+out from the personas rather than measured, in sim days (1 sim day is 1 real minute):
+* **Cobalt**, about 9 days (measured: see below).
+* **Fjord**, about 3–4 weeks: it installs fast but takes 5–14 days to switch.
+* **Echo**, about 3–4 weeks: silent until the day-7 escalation.
+* **Delta**, about 5–6 weeks: once the forgotten weekly key has been seen twice, it needs 21 days
+  of silence.
+* **Borealis**, about 6–8 weeks: it waits for the reply, then the year-end change freeze
+  (20 Dec–3 Jan) and 14 days' notice.
 
 For each partner keyrot:
 1. Asks for a new public key on the desk.

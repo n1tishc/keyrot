@@ -369,6 +369,11 @@ func (b *bot) do(ctx context.Context, w pending) error {
 				moved = append(moved, s.Name)
 			}
 		}
+		if w.Do == "switch_forgotten" && len(moved) == 0 {
+			// Told a server still uses the old key, but every one already uses the new key.
+			b.logf("%s: checked, finds no server on the old key", w.Ticket)
+			return comment(desk.NewComment{Action: desk.ActionAck, Body: "We checked: every one of our servers already uses the new key."})
+		}
 		b.logf("%s: switches %v to the new key", w.Ticket, moved)
 		body := "Done: we now log in with the new key."
 		if w.Do == "switch_forgotten" {
